@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using Alcoler.Localization;
 using Alcoler.ViewModel;
@@ -81,7 +83,7 @@ internal static class ConversationMarkdownRendering
             Decorate(document, TrimDocumentEdges);
             foreach (var strong in document.Control.GetLogicalDescendants().OfType<CBold>())
                 strong.FontWeight = FontWeight.Medium;
-            return document;
+            return new ConversationSelectionDocument(document);
         }
 
         private static void Decorate(DocumentElement element, bool trimDocumentEdges, bool nestedList = false)
@@ -180,6 +182,85 @@ internal static class ConversationMarkdownRendering
                 previous = control;
             }
         }
+    }
+
+    private sealed class ConversationSelectionDocument(DocumentElement document) : DocumentElement
+    {
+        public override Control Control => document.Control;
+        public override IEnumerable<DocumentElement> Children => document.Children;
+        public override void Select(Point from, Point to) => document.Select(from, to);
+        public override void UnSelect() => document.UnSelect();
+
+        public override void ConstructSelectedText(StringBuilder builder)
+        {
+            var start = builder.Length;
+            document.ConstructSelectedText(builder);
+            if (builder.Length > start && builder[^1] == '\n' && GetSelectionTail(document) == SelectionTail.Other)
+                builder.Length--;
+        }
+
+        private static SelectionTail GetSelectionTail(DocumentElement element) => element switch
+        {
+            DocumentRootElement root => GetSelectionTail(GetGroup(root)),
+            BlockquoteElement quote => GetSelectionTail(GetQuoteContent(quote)),
+            BorderedDocumentGroupElement border => GetSelectionTail(GetGroup(border)),
+            ListItemElement item => GetSelectionTail(GetGroup(item)),
+            DocumentGroupElement group => GetGroupTail(GetSelection(group)),
+            ListBlockElement list => GetListTail(GetSelection(list)),
+            TableBlockElement table => GetSelection(table) is null ? SelectionTail.Empty : SelectionTail.Other,
+            _ => element.GetSelectedText() switch
+            {
+                "" => SelectionTail.Empty,
+                var text when text[^1] == '\n' => SelectionTail.LiteralLineBreak,
+                _ => SelectionTail.Other,
+            },
+        };
+
+        private static SelectionTail GetGroupTail(SelectionList? selection)
+        {
+            if (selection is null)
+                return SelectionTail.Empty;
+            for (var index = selection.Count - 1; index >= 0; index--)
+            {
+                var tail = GetSelectionTail(selection[index]);
+                if (tail != SelectionTail.Empty)
+                    return tail;
+            }
+            return SelectionTail.Empty;
+        }
+
+        private static SelectionTail GetListTail(SelectionList? selection)
+        {
+            if (selection is not { Count: > 0 })
+                return SelectionTail.Empty;
+            var tail = GetSelectionTail(selection[^1]);
+            // A selected list item contributes its marker even if its selection contains no text.
+            return tail == SelectionTail.Empty ? SelectionTail.Other : tail;
+        }
+
+        private enum SelectionTail { Empty, LiteralLineBreak, Other }
+
+        // ColorDocument.Avalonia 11.0.3 exposes the full tree but not the selected children used by its serializer.
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_stack")]
+        private static extern ref DocumentGroupElement GetGroup(DocumentRootElement root);
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_wrapped")]
+        private static extern ref BorderedDocumentGroupElement GetQuoteContent(BlockquoteElement quote);
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_inner")]
+        private static extern ref DocumentGroupElement GetGroup(BorderedDocumentGroupElement border);
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_stack")]
+        private static extern ref DocumentGroupElement GetGroup(ListItemElement item);
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_prevSelection")]
+        private static extern ref SelectionList? GetSelection(DocumentGroupElement group);
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_prevSelection")]
+        private static extern ref SelectionList? GetSelection(ListBlockElement list);
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_prevSelection")]
+        private static extern ref SelectionList? GetSelection(TableBlockElement table);
     }
 
     private sealed class ConversationPlugin : IMdAvPlugin
@@ -281,6 +362,6 @@ internal static class ConversationMarkdownRendering
 
         public override void UnSelect() => text.UnSelect();
 
-        public override void ConstructSelectedText(System.Text.StringBuilder builder) => text.ConstructSelectedText(builder);
+        public override void ConstructSelectedText(StringBuilder builder) => text.ConstructSelectedText(builder);
     }
 }

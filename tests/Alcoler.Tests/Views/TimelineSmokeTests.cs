@@ -2382,8 +2382,10 @@ public class TimelineSmokeTests(Xunit.Abstractions.ITestOutputHelper output)
         return chunks + (tail?.Text ?? string.Empty);
     }
 
-    [AvaloniaFact]
-    public async Task StreamingMarkdownSelection_CopiesSelectedTextWithControlC()
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MarkdownSelection_CopiesSelectedTextWithoutTrailingNewline(bool streaming)
     {
         EnsureFluentTheme();
         var (view, viewModel, store) = CreateTimeline();
@@ -2391,9 +2393,9 @@ public class TimelineSmokeTests(Xunit.Abstractions.ITestOutputHelper output)
         try
         {
             const string text = "The quick brown fox jumps over the lazy dog.";
-            viewModel.ApplyUpdate(new ProjectionUpdate(1, TestSnapshots.State(TurnPhase.Streaming),
+            viewModel.ApplyUpdate(new ProjectionUpdate(1, TestSnapshots.State(streaming ? TurnPhase.Streaming : TurnPhase.Idle),
                 [new RowAppended(new AssistantMessageRow("a1", StrongId.NewMessageId(),
-                    [new TextPart(StrongId.NewPartId(), text + "\n\nTail")], IsStreaming: true, At: DateTimeOffset.UtcNow))],
+                    [new TextPart(StrongId.NewPartId(), text + "\n\nTail")], streaming, DateTimeOffset.UtcNow))],
                 Reset: false));
             Pump();
             await RenderAsync(window);
@@ -2415,7 +2417,7 @@ public class TimelineSmokeTests(Xunit.Abstractions.ITestOutputHelper output)
             window.KeyPressQwerty(PhysicalKey.C, RawInputModifiers.Control);
             window.KeyReleaseQwerty(PhysicalKey.C, RawInputModifiers.Control);
             Pump();
-            Assert.Equal(text, (await window.Clipboard.GetTextAsync())?.TrimEnd('\n'));
+            Assert.Equal(text, await window.Clipboard.GetTextAsync());
         }
         finally
         {

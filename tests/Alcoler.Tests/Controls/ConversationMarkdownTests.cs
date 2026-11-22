@@ -438,12 +438,42 @@ public class ConversationMarkdownTests(Xunit.Abstractions.ITestOutputHelper outp
             host.Window.KeyPressQwerty(PhysicalKey.C, RawInputModifiers.Control);
             host.Window.KeyReleaseQwerty(PhysicalKey.C, RawInputModifiers.Control);
             host.Pump();
-            Assert.Equal(clipboardText ?? expected, (await host.Window.Clipboard.GetTextAsync())?.TrimEnd('\r', '\n'));
+            Assert.Equal(clipboardText ?? expected, await host.Window.Clipboard.GetTextAsync());
         }
         finally
         {
             ConversationMarkdownFragment.ClearActiveSelection();
         }
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false, "")]
+    [InlineData(true, "")]
+    [InlineData(false, "> ")]
+    [InlineData(true, "> ")]
+    public async Task SelectionCopy_PreservesSelectedLineBreaks(bool fragment, string prefix)
+    {
+        var markdown = $"{prefix}First  \n{prefix}Second\n\nThird";
+        Control view = fragment
+            ? new ConversationMarkdownFragment { Markdown = markdown }
+            : new ConversationMarkdown { Markdown = markdown };
+        using var host = new Harness(view);
+        await host.RenderAsync();
+        var blocks = view.GetVisualDescendants().OfType<CTextBlock>().ToArray();
+        var first = Assert.Single(blocks, block => block.Text == "First\nSecond");
+        var third = Assert.Single(blocks, block => block.Text == "Third");
+        // The library uses the outer border's origin when selecting inside a quote.
+        var quoteInset = prefix.Length == 0 ? default : first.GetVisualParent()!.Bounds.Position;
+        var startInBlock = new Point(1, first.Bounds.Height / 4);
+        var startIndex = first.CalcuatePointerFrom(startInBlock.X + quoteInset.X, startInBlock.Y + quoteInset.Y).Index;
+        var start = first.TranslatePoint(startInBlock, host.Window)!.Value;
+        var secondLineStart = first.TranslatePoint(new Point(1 - quoteInset.X, first.Bounds.Height * 3 / 4 - quoteInset.Y), host.Window)!.Value;
+        var end = third.TranslatePoint(new Point(third.Bounds.Width - 1, third.Bounds.Height / 2), host.Window)!.Value;
+        var selectedFirstBlock = first.Text[startIndex..];
+
+        await AssertDragCopiesAsync(host, first, start, secondLineStart, startIndex, "First\n"[startIndex..], reverse: false);
+        await AssertDragCopiesAsync(host, first, start, end, startIndex, selectedFirstBlock, reverse: false,
+            clipboardText: selectedFirstBlock + "\nThird");
     }
 
     [AvaloniaTheory]
