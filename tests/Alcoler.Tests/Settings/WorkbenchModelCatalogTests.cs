@@ -72,6 +72,30 @@ public sealed class WorkbenchModelCatalogTests
         Assert.Contains(solModelId, template.ModelIds);
     }
 
+    [Theory]
+    [InlineData("zai-api")]
+    [InlineData("bigmodel-api")]
+    public void Templates_IncludeGlm54InCodingPlans(string templateId)
+    {
+        var template = Assert.Single(WorkbenchModelCatalog.Templates, template => template.Id == templateId);
+
+        Assert.Contains("GLM-5.4", template.ModelIds);
+    }
+
+    [Fact]
+    public void Defaults_Glm54UsesVisionAndMillionContext()
+    {
+        var provider = new WorkbenchProviderConfig("anthropic", "https://api.z.ai/api/anthropic", null, [], TemplateId: "zai-api");
+        var properties = WorkbenchModelCatalog.Defaults(provider, "GLM-5.4");
+
+        Assert.Equal(1_000_000, properties.ContextWindowTokens);
+        Assert.Equal(128_000, properties.DefaultMaxOutputTokens);
+        Assert.True(properties.SupportsImage);
+        Assert.Equal(["low", "high", "max"], properties.ReasoningLevels);
+        var reasoning = ModelOptionMapping.Evaluate(properties.ReasoningMapping!, "high");
+        Assert.Equal("high", reasoning["output_config"]!["effort"]!.GetValue<string>());
+    }
+
     [Fact]
     public void Defaults_SiteOverridesLegacyOutputAndReasoningMappings()
     {
