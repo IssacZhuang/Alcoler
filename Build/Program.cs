@@ -36,6 +36,7 @@ public sealed class BuildContext : FrostingContext
     public string OutputDir { get; }
     public string PackageDir { get; }
     public string Version { get; }
+    public string PackageName => $"Alcoler-{Version}-{TargetRuntime}";
 
     public BuildContext(ICakeContext context)
         : base(context)
@@ -173,9 +174,8 @@ public sealed class PackageTask : FrostingTask<BuildContext>
         }
 
         Directory.CreateDirectory(context.PackageDir);
-        var packageName = $"Alcoler-{context.Version}-{context.TargetRuntime}";
-        var packagePath = IOPath.Combine(context.PackageDir, $"{packageName}.zip");
-        var unpackedDir = IOPath.Combine(context.PackageDir, $"{packageName}-unpacked");
+        var packagePath = IOPath.Combine(context.PackageDir, $"{context.PackageName}.zip");
+        var unpackedDir = IOPath.Combine(context.PackageDir, $"{context.PackageName}-unpacked");
         if (File.Exists(packagePath))
         {
             File.Delete(packagePath);
@@ -194,19 +194,21 @@ public sealed class PackageTask : FrostingTask<BuildContext>
         context.Log.Information($"Packaging output -> {packagePath}");
         if (context.TargetRuntime.StartsWith("osx"))
         {
-            StageAppBundle(context, unpackedDir);
-            var bundleDir = IOPath.Combine(unpackedDir, "Alcoler.app");
-            CreatePackageZip(context, bundleDir, packagePath, "Alcoler.app");
+            var bundleDir = PackageFiles.StageMacAppBundle(context, unpackedDir);
+            PackageFiles.CreatePackageZip(context, bundleDir, packagePath, "Alcoler.app");
         }
         else
         {
-            CreatePackageZip(context, context.OutputDir, packagePath, entryRoot: null);
+            PackageFiles.CreatePackageZip(context, context.OutputDir, packagePath, entryRoot: null);
             context.Log.Information($"Staging unpacked output -> {unpackedDir}");
-            CopyDirectory(context.OutputDir, unpackedDir);
+            PackageFiles.CopyDirectory(context.OutputDir, unpackedDir);
         }
     }
+}
 
-    private static string StageAppBundle(BuildContext context, string unpackedDir)
+internal static class PackageFiles
+{
+    public static string StageMacAppBundle(BuildContext context, string unpackedDir)
     {
         var contentsDir = IOPath.Combine(unpackedDir, "Alcoler.app", "Contents");
         var macosDir = IOPath.Combine(contentsDir, "MacOS");
@@ -243,7 +245,7 @@ public sealed class PackageTask : FrostingTask<BuildContext>
                 <key>LSApplicationCategoryType</key>
                 <string>public.app-category.developer-tools</string>
                 <key>LSMinimumSystemVersion</key>
-                <string>12.0</string>
+                <string>15.0</string>
                 <key>NSHighResolutionCapable</key>
                 <true/>
                 <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -313,7 +315,7 @@ public sealed class PackageTask : FrostingTask<BuildContext>
         stream.WriteByte((byte)value);
     }
 
-    private static void CopyDirectory(string sourceDir, string destinationDir)
+    public static void CopyDirectory(string sourceDir, string destinationDir)
     {
         Directory.CreateDirectory(destinationDir);
         foreach (var directory in Directory.GetDirectories(sourceDir, "*", SearchOption.AllDirectories))
@@ -330,7 +332,7 @@ public sealed class PackageTask : FrostingTask<BuildContext>
         }
     }
 
-    private static void CreatePackageZip(
+    public static void CreatePackageZip(
         BuildContext context, string sourceDir, string packagePath, string? entryRoot)
     {
         const int modeExecutable = unchecked((int)0x81ED0000); // 0755

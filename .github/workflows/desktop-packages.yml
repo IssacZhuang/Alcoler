@@ -1,0 +1,198 @@
+name: desktop-packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ${{ matrix.runs-on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            runs-on: windows-latest
+            suffix: -Setup.exe
+          - rid: osx-arm64
+            runs-on: macos-15
+            suffix: .dmg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        id: sdk
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Test with .NET 10
+        shell: pwsh
+        env:
+          SDK_VERSION: ${{ steps.sdk.outputs.dotnet-version }}
+        run: |
+          if ($env:SDK_VERSION -notmatch '^10\.0\.[0-9]+$') {
+            throw "Expected a .NET 10 SDK, got '$env:SDK_VERSION'"
+          }
+          @{ sdk = @{ version = $env:SDK_VERSION; rollForward = 'disable' } } |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath global.json
+          dotnet run --project Build -- --target=Test --runtime=${{ matrix.rid }}
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $options = @('--target=InstallPackage', '--runtime=${{ matrix.rid }}')
+          if ($IsWindows) {
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if (!$iscc) { throw 'Inno Setup 6 (ISCC.exe) is missing from the runner image.' }
+            $options += "--iscc=$iscc"
+          }
+          dotnet run --project Build -- @options
+
+      - name: Verify package checksum
+        id: verify
+        shell: pwsh
+        working-directory: artifacts/Release/Package
+        env:
+          PACKAGE_PATTERN: Alcoler-*-${{ matrix.rid }}${{ matrix.suffix }}
+        run: |
+          $packages = @(Get-ChildItem -File -Filter $env:PACKAGE_PATTERN)
+          if ($packages.Count -ne 1) {
+            throw "Expected one $env:PACKAGE_PATTERN, found $($packages.Count)"
+          }
+          $package = $packages[0]
+          $checksum = Get-Content -LiteralPath "$($package.FullName).sha256" -Raw
+          $hash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash
+          $name = [regex]::Escape($package.Name)
+          if ($checksum -cnotmatch "\A(?i:$hash) [ *]$name\r?\n?\z") {
+            throw "Invalid SHA-256 sidecar for $($package.Name)"
+          }
+          "filename=$($package.Name)" >> $env:GITHUB_OUTPUT
+
+      - name: Smoke test Windows installer
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        working-directory: artifacts/Release/Package
+        env:
+          PACKAGE_FILE: ${{ steps.verify.outputs.filename }}
+        run: |
+          $installer = (Get-Item -LiteralPath $env:PACKAGE_FILE).FullName
+          $scratch = Join-Path $env:RUNNER_TEMP 'alcoler-package-smoke'
+          $installDir = Join-Path $scratch 'Alcoler Install'
+          $appExe = Join-Path $installDir 'Alcoler.exe'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Alcoler.lnk'
+          $uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          $shell = New-Object -ComObject WScript.Shell
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+
+          function Invoke-Inno([string]$exe, [string]$phase, [string[]]$arguments = @()) {
+            $log = Join-Path $scratch "$phase.log"
+            $flags = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"") + $arguments
+            $process = Start-Process -FilePath $exe -ArgumentList $flags -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+              if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 50 }
+              throw "Inno $phase exited with code $($process.ExitCode)"
+            }
+          }
+
+          function Get-VerifiedRegistration {
+            if (!(Test-Path -LiteralPath $shortcut -PathType Leaf) -or
+                $shell.CreateShortcut($shortcut).TargetPath -ne $appExe) {
+              throw "Start Menu shortcut is missing or does not target $appExe"
+            }
+            $entries = @(Get-ItemProperty -Path "$uninstallRoot\*_is1" | Where-Object {
+              ([string]$_.InstallLocation).TrimEnd('\') -eq $installDir
+            })
+            if ($entries.Count -ne 1) { throw 'Expected one per-user Inno uninstall registration.' }
+            $entries[0].PSPath
+          }
+
+          $setupFlags = @('/SP-', "/DIR=`"$installDir`"")
+          Invoke-Inno $installer 'install' $setupFlags
+          foreach ($file in 'Alcoler.exe', 'alco_grep.dll', 'tools\ripgrep\rg.exe') {
+            if (!(Test-Path -LiteralPath (Join-Path $installDir $file) -PathType Leaf)) {
+              throw "Installed package is missing $file"
+            }
+          }
+          & (Join-Path $installDir 'tools\ripgrep\rg.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Bundled ripgrep --version failed.' }
+          $registration = Get-VerifiedRegistration
+
+          $dataDir = Join-Path $HOME '.alcoler'
+          $sentinel = Join-Path $dataDir "package-smoke-$env:GITHUB_RUN_ID.txt"
+          New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          Set-Content -LiteralPath $sentinel -Value 'preserve' -NoNewline
+
+          Invoke-Inno $installer 'reinstall' $setupFlags
+          if ((Get-VerifiedRegistration) -ne $registration) { throw 'Reinstall changed the uninstall registration.' }
+          if ((Get-Content -LiteralPath $sentinel -Raw) -cne 'preserve') { throw 'Reinstall changed user data.' }
+
+          $uninstallers = @(Get-ChildItem -LiteralPath $installDir -File -Filter 'unins*.exe')
+          if ($uninstallers.Count -ne 1) { throw 'Expected one installed Inno uninstaller.' }
+          Invoke-Inno $uninstallers[0].FullName 'uninstall'
+          if ((Test-Path -LiteralPath $appExe) -or (Test-Path -LiteralPath $shortcut) -or
+              (Test-Path -LiteralPath $registration)) {
+            throw 'Uninstall left the app, its Start Menu shortcut, or its registration behind.'
+          }
+          if ((Get-Content -LiteralPath $sentinel -Raw) -cne 'preserve') { throw 'Uninstall changed user data.' }
+          Remove-Item -LiteralPath $sentinel
+
+      - name: Smoke test macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: artifacts/Release/Package
+        env:
+          PACKAGE_FILE: ${{ steps.verify.outputs.filename }}
+        run: |
+          dmg="$PWD/$PACKAGE_FILE"
+          hdiutil verify "$dmg"
+          scratch=$(mktemp -d "$RUNNER_TEMP/alcoler-package.XXXXXX")
+          mount_dir="$scratch/mount"
+          mounted=false
+          cleanup() {
+            if "$mounted"; then
+              hdiutil detach "$mount_dir" || hdiutil detach -force "$mount_dir" || return 1
+            fi
+            rm -rf "$scratch"
+          }
+          trap cleanup EXIT
+          mkdir "$mount_dir" "$scratch/Applications"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg"
+          mounted=true
+
+          if [[ ! -L "$mount_dir/Applications" || $(readlink "$mount_dir/Applications") != /Applications ]]; then
+            echo 'Missing Applications symlink to /Applications' >&2
+            exit 1
+          fi
+          bundle="$mount_dir/Alcoler.app"
+          plist="$bundle/Contents/Info.plist"
+          plutil -lint "$plist"
+          if [[ $(plutil -extract CFBundleExecutable raw -o - "$plist") != Alcoler ||
+                $(plutil -extract CFBundleIdentifier raw -o - "$plist") != com.issaczhuang.Alcoler ]]; then
+            echo 'Unexpected Alcoler bundle identity' >&2
+            exit 1
+          fi
+          for exe in "$bundle/Contents/MacOS/Alcoler" "$bundle/Contents/MacOS/tools/ripgrep/rg"; do
+            if [[ ! -f "$exe" || ! -x "$exe" ]]; then
+              echo "Missing or non-executable: $exe" >&2
+              exit 1
+            fi
+          done
+          test -f "$bundle/Contents/MacOS/libalco_grep.dylib"
+          ditto "$bundle" "$scratch/Applications/Alcoler.app"
+          "$scratch/Applications/Alcoler.app/Contents/MacOS/tools/ripgrep/rg" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alcoler-${{ matrix.rid }}
+          path: |
+            artifacts/Release/Package/${{ steps.verify.outputs.filename }}
+            artifacts/Release/Package/${{ steps.verify.outputs.filename }}.sha256
+          if-no-files-found: error

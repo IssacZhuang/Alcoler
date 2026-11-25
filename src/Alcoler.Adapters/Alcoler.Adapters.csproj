@@ -27,15 +27,15 @@
     <!-- Bundled ripgrep for Bash-session shims, one directory per RID; packaging
          copies only the target platform's binary flat next to the app. The
          alco-grep library is delivered separately by IncludeAlcoGrepNative. -->
-    <Content Include="$(MSBuildThisFileDirectory)tools\ripgrep\$(_AlcoGrepRid)\$(_AlcoGrepRgName)"
-             Condition="Exists('$(MSBuildThisFileDirectory)tools\ripgrep\$(_AlcoGrepRid)\$(_AlcoGrepRgName)')">
+    <Content Include="$(MSBuildThisFileDirectory)Tools\ripgrep\$(_AlcoGrepRid)\$(_AlcoGrepRgName)"
+             Condition="Exists('$(MSBuildThisFileDirectory)Tools\ripgrep\$(_AlcoGrepRid)\$(_AlcoGrepRgName)')">
       <Link>tools\ripgrep\$(_AlcoGrepRgName)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
       <Visible>False</Visible>
     </Content>
-    <Content Include="$(MSBuildThisFileDirectory)tools\ripgrep\LICENSE-*;$(MSBuildThisFileDirectory)tools\ripgrep\UNLICENSE">
+    <Content Include="$(MSBuildThisFileDirectory)Tools\ripgrep\LICENSE-*;$(MSBuildThisFileDirectory)Tools\ripgrep\UNLICENSE">
       <Link>tools\ripgrep\%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
