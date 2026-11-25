@@ -576,7 +576,7 @@ public sealed class BrowserTool : ITool, IPlatformGatedTool
         Add("download_media", "Fetch an HTTP(S) media URL into a bounded artifact, not a local path.", "url", "fileName", timeout: true);
         Add("viewport", "Set viewport width 320..3840 and height 320..2160, subject to native support.", "width height");
         Add("visibility", "Set browser visibility, subject to native support.", "visible");
-        Add("finalize", "Report final state; keep lists retained tab IDs; never auto-close other tabs.", optional: "keep");
+        Add("finalize", "Report final state; keep lists retained tab IDs. The browser session still closes after its idle timeout.", optional: "keep");
         Add("record_start", "Start bounded recording if supported; maximum 90 seconds and 30 FPS.", optional: "maxDurationMs fps");
         Add("record_status", "Return recording status and media artifact when ready, if supported.");
         Add("record_cancel", "Cancel recording and release its resources, if supported.");

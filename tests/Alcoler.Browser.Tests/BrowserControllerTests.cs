@@ -216,6 +216,138 @@ public sealed class BrowserControllerTests
     }
 
     [Fact]
+    public async Task IdleSession_ClosesTabsAndPublishesEmptyStatus()
+    {
+        var time = new ManualTimeProvider();
+        using var host = new TestHost();
+        using var controller = new BrowserController(host, idleCloseTimeout: TimeSpan.FromMinutes(15), timeProvider: time);
+        var statuses = new List<BrowserSessionStatus>();
+        controller.StatusChanged += (_, e) =>
+        {
+            if (e.SessionId == First) statuses.Add(e.Status);
+        };
+        var tab = await controller.ExecuteAsync(First, Command("new_tab"), default);
+        Assert.True(tab.Ok, tab.Error);
+
+        time.Advance(TimeSpan.FromMinutes(14));
+        Assert.Single(host.Pages);
+
+        time.Advance(TimeSpan.FromMinutes(1));
+        await host.CloseCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(host.Pages);
+        Assert.Equal(tab.TabId, Assert.Single(host.Closed));
+        Assert.Null(controller.GetStatus(First));
+        Assert.True(statuses[^1].Tabs is null or { Count: 0 });
+        Assert.Equal(BrowserSessionState.Idle, statuses[^1].State);
+    }
+
+    [Fact]
+    public async Task BrowserActivity_PostponesIdleClose()
+    {
+        var time = new ManualTimeProvider();
+        using var host = new TestHost();
+        using var controller = new BrowserController(host, idleCloseTimeout: TimeSpan.FromMinutes(15), timeProvider: time);
+        Assert.True((await controller.ExecuteAsync(First, Command("new_tab"), default)).Ok);
+
+        time.Advance(TimeSpan.FromMinutes(10));
+        Assert.True((await controller.ExecuteAsync(First, Command("tabs"), default)).Ok);
+        time.Advance(TimeSpan.FromMinutes(10));
+        Assert.Single(host.Pages);
+        Assert.Empty(host.Closed);
+
+        time.Advance(TimeSpan.FromMinutes(5));
+        await host.CloseCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(host.Pages);
+    }
+
+    [Fact]
+    public async Task ActiveAgentSession_PostponesIdleClose()
+    {
+        var time = new ManualTimeProvider();
+        var active = true;
+        using var host = new TestHost();
+        using var controller = new BrowserController(host, idleCloseTimeout: TimeSpan.FromMinutes(15),
+            timeProvider: time, isSessionActive: _ => active);
+        Assert.True((await controller.ExecuteAsync(First, Command("new_tab"), default)).Ok);
+
+        time.Advance(TimeSpan.FromMinutes(20));
+        Assert.Single(host.Pages);
+        Assert.Empty(host.Closed);
+
+        active = false;
+        time.Advance(TimeSpan.FromMinutes(1));
+        await host.CloseCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(host.Pages);
+    }
+
+    [Fact]
+    public async Task BusyBrowserAction_PostponesIdleClose()
+    {
+        var time = new ManualTimeProvider();
+        using var host = new TestHost();
+        using var controller = new BrowserController(host, idleCloseTimeout: TimeSpan.FromMinutes(15), timeProvider: time);
+        var tab = await controller.ExecuteAsync(First, Command("new_tab"), default);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.SendHook = async (method, ct) =>
+        {
+            if (method != "Page.reload") return;
+            entered.TrySetResult();
+            await release.Task.WaitAsync(ct);
+        };
+        var pending = controller.ExecuteAsync(First, new BrowserCommandAction("reload", BrowserJson.Element(
+            new Dictionary<string, object?> { ["waitUntil"] = "commit" })) { TabId = tab.TabId }, default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        time.Advance(TimeSpan.FromMinutes(16));
+        Assert.Single(host.Pages);
+        Assert.Empty(host.Closed);
+
+        release.TrySetResult();
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(result.Ok, result.Error);
+        time.Advance(TimeSpan.FromMinutes(15));
+        await host.CloseCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(host.Pages);
+    }
+
+    [Fact]
+    public async Task CloseSession_ClosesTabsAndAllowsAFreshBrowserSession()
+    {
+        using var host = new TestHost();
+        using var controller = new BrowserController(host);
+        var tab = await controller.ExecuteAsync(First, Command("new_tab"), default);
+        Assert.True(tab.Ok, tab.Error);
+
+        Assert.True(await controller.CloseSessionAsync(First));
+        Assert.Empty(host.Pages);
+        Assert.Null(controller.GetStatus(First));
+
+        var reopened = await controller.ExecuteAsync(First, Command("new_tab"), default);
+        Assert.True(reopened.Ok, reopened.Error);
+        Assert.NotEqual(tab.TabId, reopened.TabId);
+        Assert.Single(host.Pages);
+    }
+
+    [Fact]
+    public async Task IdleCloseTimeout_CanBeDisabledAndReenabled()
+    {
+        var time = new ManualTimeProvider();
+        using var host = new TestHost();
+        using var controller = new BrowserController(host, idleCloseTimeout: TimeSpan.FromMinutes(15), timeProvider: time);
+        Assert.True((await controller.ExecuteAsync(First, Command("new_tab"), default)).Ok);
+
+        controller.IdleCloseTimeout = null;
+        time.Advance(TimeSpan.FromHours(1));
+        Assert.Single(host.Pages);
+
+        controller.IdleCloseTimeout = TimeSpan.FromMinutes(15);
+        time.Advance(TimeSpan.Zero);
+        await host.CloseCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(host.Pages);
+    }
+
+    [Fact]
     public void JsonValues_AreWrittenWithoutReflection()
     {
         var value = BrowserJson.Element(new Dictionary<string, object?>
@@ -244,6 +376,7 @@ public sealed class BrowserControllerTests
         public bool FailRejection { get; init; }
         public bool RejectionTokenWasCanceled { get; private set; }
         public List<(SessionId Session, string Target)> RejectedPopups { get; } = [];
+        public Func<string, CancellationToken, Task>? SendHook { get; set; }
         public TaskCompletionSource CloseCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public event EventHandler<BrowserNewTabRequestedEventArgs>? NewTabRequested
         {
@@ -256,7 +389,7 @@ public sealed class BrowserControllerTests
             lock (_sync)
             {
                 if (adoptTargetId is not null) Adoptions.Add((tabId, adoptTargetId));
-                var page = new TestPage(tabId);
+                var page = new TestPage(tabId, this);
                 Pages.Add(tabId, page);
                 Owners.Add(tabId, sessionId);
                 return Task.FromResult<IBrowserPage>(page);
@@ -289,18 +422,86 @@ public sealed class BrowserControllerTests
         public void Dispose() { }
     }
 
-    private sealed class TestPage(string id) : IBrowserPage
+    private sealed class TestPage(string id, TestHost host) : IBrowserPage
     {
         public string Id { get; } = id;
         public event EventHandler<BrowserProtocolEvent>? ProtocolEvent;
         public void Raise(string method) => ProtocolEvent?.Invoke(this, new(method, BrowserJson.Element(new Dictionary<string, object?>())));
-        public Task<JsonElement> SendAsync(string method, object? parameters, CancellationToken cancellationToken, string? sessionId = null)
+        public async Task<JsonElement> SendAsync(string method, object? parameters, CancellationToken cancellationToken, string? sessionId = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return Task.FromResult(method == "Page.getFrameTree"
-                ? JsonDocument.Parse("""{"frameTree":{"frame":{"id":"main","url":"about:blank"}}}""").RootElement.Clone()
-                : BrowserJson.Element(new Dictionary<string, object?>()));
+            if (host.SendHook is { } hook) await hook(method, cancellationToken);
+            return method switch
+            {
+                "Page.getFrameTree" => JsonDocument.Parse(
+                    """{"frameTree":{"frame":{"id":"main","url":"about:blank"}}}""").RootElement.Clone(),
+                "Page.createIsolatedWorld" => JsonDocument.Parse(
+                    """{"executionContextId":1}""").RootElement.Clone(),
+                "Runtime.evaluate" => JsonDocument.Parse(
+                    """{"result":{"value":{"url":"about:blank","title":"New tab"}}}""").RootElement.Clone(),
+                _ => BrowserJson.Element(new Dictionary<string, object?>()),
+            };
         }
         public void Dispose() { }
+    }
+
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private readonly Lock _sync = new();
+        private readonly List<ManualTimer> _timers = [];
+        private DateTimeOffset _now = DateTimeOffset.UnixEpoch;
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            lock (_sync) return _now;
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ManualTimer(this, callback, state);
+            lock (_sync) _timers.Add(timer);
+            timer.Change(dueTime, period);
+            return timer;
+        }
+
+        public void Advance(TimeSpan amount)
+        {
+            ManualTimer[] due;
+            lock (_sync)
+            {
+                _now += amount;
+                due = _timers.Where(timer => timer.Due <= _now).ToArray();
+                foreach (var timer in due) timer.Due = null;
+            }
+            foreach (var timer in due) timer.Fire();
+        }
+
+        private sealed class ManualTimer(ManualTimeProvider owner, TimerCallback callback, object? state) : ITimer
+        {
+            public DateTimeOffset? Due;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                lock (owner._sync) Due = dueTime == Timeout.InfiniteTimeSpan ? null : owner._now + dueTime;
+                return true;
+            }
+
+            public void Fire() => callback(state);
+
+            public void Dispose()
+            {
+                lock (owner._sync)
+                {
+                    Due = null;
+                    owner._timers.Remove(this);
+                }
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 }

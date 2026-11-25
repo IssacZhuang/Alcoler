@@ -10,23 +10,62 @@ namespace Alcoler.Browser;
 public sealed class BrowserController : IBrowserController
 {
     private const int MaxTabs = 32;
+    private static readonly TimeSpan IdleCloseRetry = TimeSpan.FromMinutes(1);
     private readonly IBrowserHost _host;
     private readonly ILogger _logger;
     private readonly string _backendName;
     private readonly string? _capabilitiesText;
+    private readonly TimeProvider _timeProvider;
+    private readonly Func<SessionId, bool>? _isSessionActive;
     private readonly Lock _sync = new();
     private readonly Dictionary<SessionId, SessionEntry> _sessions = [];
     private readonly CancellationTokenSource _shutdown = new();
+    private TimeSpan? _idleCloseTimeout;
     private int _reservedTabs;
     private bool _disposed;
 
     public BrowserController(IBrowserHost host, ILogger<BrowserController>? logger = null,
-        string backendName = "webview2", string? capabilitiesText = null)
+        string backendName = "webview2", string? capabilitiesText = null,
+        TimeSpan? idleCloseTimeout = null, TimeProvider? timeProvider = null,
+        Func<SessionId, bool>? isSessionActive = null)
     {
         _host = host;
         _logger = logger ?? NullLogger<BrowserController>.Instance;
         _backendName = backendName;
         _capabilitiesText = capabilitiesText;
+        _idleCloseTimeout = idleCloseTimeout is { } timeout && timeout > TimeSpan.Zero ? timeout : null;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _isSessionActive = isSessionActive;
+    }
+
+    public TimeSpan? IdleCloseTimeout
+    {
+        get
+        {
+            lock (_sync) return _idleCloseTimeout;
+        }
+        set
+        {
+            var timeout = value is { } candidate && candidate > TimeSpan.Zero ? candidate : (TimeSpan?)null;
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _idleCloseTimeout = timeout;
+                foreach (var (sessionId, session) in _sessions)
+                {
+                    if (session.Closed) continue;
+                    if (timeout is null)
+                    {
+                        session.IdleTimer?.Dispose();
+                        session.IdleTimer = null;
+                    }
+                    else
+                    {
+                        RearmIdleTimerLocked(sessionId, session);
+                    }
+                }
+            }
+        }
     }
 
     public event EventHandler<BrowserStatusChangedEventArgs>? StatusChanged;
@@ -42,14 +81,25 @@ public sealed class BrowserController : IBrowserController
     public async Task<BrowserActionResult> ExecuteAsync(
         SessionId sessionId, BrowserAction action, CancellationToken cancellationToken)
     {
-        SessionEntry session;
-        lock (_sync)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            session = GetSession(sessionId);
-        }
         using var pending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
-        await session.Gate.WaitAsync(pending.Token).ConfigureAwait(false);
+        SessionEntry session;
+        while (true)
+        {
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                session = GetSession(sessionId);
+                NoteActivityLocked(sessionId, session);
+            }
+            await session.Gate.WaitAsync(pending.Token).ConfigureAwait(false);
+            lock (_sync)
+            {
+                if (!_disposed && !session.Closed
+                    && _sessions.TryGetValue(sessionId, out var current) && ReferenceEquals(current, session))
+                    break;
+            }
+            session.Gate.Release();
+        }
         try
         {
             lock (_sync)
@@ -83,6 +133,7 @@ public sealed class BrowserController : IBrowserController
             {
                 if (ReferenceEquals(session.Inflight, pending)) session.Inflight = null;
                 session.Busy = false;
+                if (!session.Closed) NoteActivityLocked(sessionId, session);
             }
             Publish(sessionId, session);
             session.Gate.Release();
@@ -333,8 +384,9 @@ public sealed class BrowserController : IBrowserController
     {
         lock (_sync)
         {
-            if (_disposed) return;
-            var due = DateTimeOffset.UtcNow - session.Status.UpdatedAt >= DownloadsStalenessBound
+            if (_disposed || session.Closed) return;
+            NoteActivityLocked(id, session);
+            var due = _timeProvider.GetUtcNow() - session.Status.UpdatedAt >= DownloadsStalenessBound
                 ? TimeSpan.Zero
                 : DownloadsCoalesceInterval;
             if (session.DownloadsTimer is null)
@@ -349,7 +401,7 @@ public sealed class BrowserController : IBrowserController
         BrowserSessionStatus status;
         lock (_sync)
         {
-            if (_disposed) return;
+            if (_disposed || session.Closed) return;
             var tabs = new BrowserTabStatus[session.Tabs.Count];
             var index = 0;
             BrowserTabStatus? active = null;
@@ -364,7 +416,7 @@ public sealed class BrowserController : IBrowserController
             status = new BrowserSessionStatus(
                 session.Busy ? BrowserSessionState.Busy : session.Error is not null ? BrowserSessionState.Failed
                     : tabs.Length > 0 ? BrowserSessionState.Launched : BrowserSessionState.Idle,
-                active?.Url, active?.Title, UpdatedAt: DateTimeOffset.UtcNow, Tabs: tabs,
+                active?.Url, active?.Title, UpdatedAt: _timeProvider.GetUtcNow(), Tabs: tabs,
                 ActiveTabId: session.ActiveTabId, Error: session.Error);
             session.Status = status;
             // An immediate publish already reflects everything a pending progress debounce would publish.
@@ -377,7 +429,7 @@ public sealed class BrowserController : IBrowserController
     {
         if (!_sessions.TryGetValue(id, out var entry))
         {
-            entry = new();
+            entry = new() { LastActivityAt = _timeProvider.GetUtcNow() };
             _sessions.Add(id, entry);
         }
         return entry;
@@ -418,10 +470,199 @@ public sealed class BrowserController : IBrowserController
         entry.Automation.Dispose();
     }
 
+    public void TouchSession(SessionId sessionId)
+    {
+        lock (_sync)
+        {
+            if (_disposed || !_sessions.TryGetValue(sessionId, out var session) || session.Closed) return;
+            NoteActivityLocked(sessionId, session);
+        }
+    }
+
+    public async Task<bool> CloseSessionAsync(SessionId sessionId, CancellationToken cancellationToken = default)
+    {
+        SessionEntry? session;
+        lock (_sync)
+        {
+            if (_disposed || !_sessions.TryGetValue(sessionId, out session)) return false;
+            session.Inflight?.Cancel();
+        }
+        try
+        {
+            await session.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        try
+        {
+            return await CloseSessionCoreAsync(sessionId, session).ConfigureAwait(false);
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+    }
+
+    private async Task<bool> CloseSessionCoreAsync(SessionId sessionId, SessionEntry session)
+    {
+        TabEntry[] tabs;
+        BrowserSessionStatus? closedStatus;
+        lock (_sync)
+        {
+            if (_disposed || session.Closed
+                || !_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, session))
+                return false;
+            session.Closed = true;
+            _sessions.Remove(sessionId);
+            _reservedTabs = Math.Max(0, _reservedTabs - session.Tabs.Count);
+            tabs = [.. session.Tabs.Values];
+            session.Tabs.Clear();
+            session.ActiveTabId = null;
+            session.IdleTimer?.Dispose();
+            session.IdleTimer = null;
+            session.DownloadsTimer?.Dispose();
+            session.DownloadsTimer = null;
+            closedStatus = new BrowserSessionStatus(BrowserSessionState.Idle, UpdatedAt: _timeProvider.GetUtcNow());
+            session.Status = closedStatus;
+        }
+        foreach (var tab in tabs) Detach(tab);
+        try
+        {
+            StatusChanged?.Invoke(this, new(sessionId, closedStatus));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        {
+            _logger.LogWarning(ex, "Publishing the closed browser status for {SessionId} failed", sessionId);
+        }
+        foreach (var tab in tabs)
+        {
+            try
+            {
+                await _host.ClosePageAsync(tab.Page.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+            {
+                _logger.LogWarning(ex, "Closing browser tab {TabId} during session close failed", tab.Page.Id);
+            }
+        }
+        return true;
+    }
+
+    private async Task CloseIdleSessionAsync(SessionId sessionId, SessionEntry session)
+    {
+        try
+        {
+            if (_disposed) return;
+            await session.Gate.WaitAsync(_shutdown.Token).ConfigureAwait(false);
+            try
+            {
+                if (!TryBeginIdleClose(sessionId, session, out var rearm))
+                {
+                    if (rearm is { } delay)
+                    {
+                        lock (_sync)
+                        {
+                            if (!_disposed && !session.Closed) ArmIdleTimerLocked(sessionId, session, delay);
+                        }
+                    }
+                    return;
+                }
+                await CloseSessionCoreAsync(sessionId, session).ConfigureAwait(false);
+            }
+            finally
+            {
+                session.Gate.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        {
+            _logger.LogWarning(ex, "Closing idle browser session {SessionId} failed", sessionId);
+        }
+    }
+
+    private bool TryBeginIdleClose(SessionId sessionId, SessionEntry session, out TimeSpan? rearm)
+    {
+        rearm = null;
+        TimeSpan timeout;
+        lock (_sync)
+        {
+            if (_disposed || session.Closed || _idleCloseTimeout is not { } configured
+                || !_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, session))
+                return false;
+            timeout = configured;
+            if (session.Busy)
+            {
+                rearm = RetryDelay(timeout);
+                return false;
+            }
+            var remaining = timeout - (_timeProvider.GetUtcNow() - session.LastActivityAt);
+            if (remaining > TimeSpan.Zero)
+            {
+                rearm = remaining;
+                return false;
+            }
+        }
+        if (_isSessionActive?.Invoke(sessionId) == true)
+        {
+            rearm = RetryDelay(timeout);
+            return false;
+        }
+        lock (_sync)
+        {
+            if (_disposed || session.Closed || _idleCloseTimeout is null
+                || !_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, session))
+                return false;
+            if (session.Busy)
+            {
+                rearm = RetryDelay(timeout);
+                return false;
+            }
+            var remaining = timeout - (_timeProvider.GetUtcNow() - session.LastActivityAt);
+            if (remaining > TimeSpan.Zero)
+            {
+                rearm = remaining;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static TimeSpan RetryDelay(TimeSpan timeout) =>
+        timeout < IdleCloseRetry ? timeout : IdleCloseRetry;
+
+    private void NoteActivityLocked(SessionId sessionId, SessionEntry session)
+    {
+        session.LastActivityAt = _timeProvider.GetUtcNow();
+        if (_idleCloseTimeout is { } timeout)
+            ArmIdleTimerLocked(sessionId, session, timeout);
+    }
+
+    private void RearmIdleTimerLocked(SessionId sessionId, SessionEntry session)
+    {
+        if (_idleCloseTimeout is not { } timeout) return;
+        var remaining = timeout - (_timeProvider.GetUtcNow() - session.LastActivityAt);
+        ArmIdleTimerLocked(sessionId, session, remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero);
+    }
+
+    private void ArmIdleTimerLocked(SessionId sessionId, SessionEntry session, TimeSpan delay)
+    {
+        if (_disposed || session.Closed || _idleCloseTimeout is null) return;
+        session.IdleTimer ??= _timeProvider.CreateTimer(
+            _ => _ = CloseIdleSessionAsync(sessionId, session), null,
+            Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        session.IdleTimer.Change(delay < TimeSpan.Zero ? TimeSpan.Zero : delay, Timeout.InfiniteTimeSpan);
+    }
+
     public void Dispose()
     {
         TabEntry[] tabs;
         Timer?[] timers;
+        ITimer?[] idleTimers;
         lock (_sync)
         {
             if (_disposed) return;
@@ -430,9 +671,11 @@ public sealed class BrowserController : IBrowserController
             foreach (var session in _sessions.Values) session.Inflight?.Cancel();
             tabs = _sessions.Values.SelectMany(session => session.Tabs.Values).ToArray();
             timers = _sessions.Values.Select(session => session.DownloadsTimer).Where(timer => timer is not null).ToArray();
+            idleTimers = _sessions.Values.Select(session => session.IdleTimer).Where(timer => timer is not null).ToArray();
             _sessions.Clear();
             _reservedTabs = 0;
         }
+        foreach (var timer in idleTimers) timer!.Dispose();
         foreach (var timer in timers) timer!.Dispose();
         foreach (var tab in tabs) Detach(tab);
         _host.Dispose();
@@ -452,6 +695,9 @@ public sealed class BrowserController : IBrowserController
         public string? Error { get; set; }
         public CancellationTokenSource? Inflight { get; set; }
         public Timer? DownloadsTimer { get; set; }
+        public ITimer? IdleTimer { get; set; }
+        public DateTimeOffset LastActivityAt { get; set; }
+        public bool Closed { get; set; }
         public BrowserSessionStatus Status { get; set; } = new(BrowserSessionState.Idle);
     }
 

@@ -551,6 +551,26 @@
                                 VerticalAlignment="Center" AutomationProperties.Name="{loc:Loc settings_browser_embedded}" />
                 </Grid>
               </Border>
+              <Border Background="{DynamicResource AlcolerCard}" BorderThickness="0"
+                      CornerRadius="{DynamicResource AlcolerRadiusXLarge}" Padding="16">
+                <Grid ColumnDefinitions="*,224" ColumnSpacing="16">
+                  <StackPanel Spacing="4" VerticalAlignment="Center">
+                    <TextBlock Classes="fieldLabel" Text="{loc:Loc settings_browser_idle_close}" />
+                    <TextBlock Classes="description"
+                               Text="{loc:Loc settings_browser_idle_close_description}" />
+                  </StackPanel>
+                  <ComboBox Grid.Column="1" ItemsSource="{Binding BrowserIdleCloseChoices}"
+                            SelectedItem="{Binding SelectedBrowserIdleClose, Mode=TwoWay}"
+                            HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                            AutomationProperties.Name="{loc:Loc settings_browser_idle_close}">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="vm:BrowserIdleCloseChoice">
+                        <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+                </Grid>
+              </Border>
             </StackPanel>
           </ScrollViewer>
 

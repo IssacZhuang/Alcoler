@@ -15,6 +15,8 @@ public sealed record ShellChoice(string Label, ShellEnvironment? Environment = n
 
 public sealed record LanguageChoice(string Value, string Display);
 
+public sealed record BrowserIdleCloseChoice(int Minutes, string Label);
+
 public sealed partial class ProviderViewModel : ObservableObject
 {
     private readonly Action<ProviderViewModel> _removeFromParent;
@@ -195,6 +197,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _embeddedBrowserView;
 
+    [ObservableProperty]
+    private BrowserIdleCloseChoice? _selectedBrowserIdleClose;
+
     private bool _initialEmbeddedBrowserView;
 
     [ObservableProperty]
@@ -230,6 +235,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SupportsEmbeddedBrowserView = isWindows;
         EmbeddedBrowserView = config.Browser?.EmbeddedView ?? isWindows;
         _initialEmbeddedBrowserView = EmbeddedBrowserView;
+        var idleMinutes = config.Browser?.EffectiveIdleCloseMinutes ?? WorkbenchBrowserConfig.DefaultIdleCloseMinutes;
+        var idleValues = new SortedSet<int> { 0, 5, 10, 15, 30, 60 };
+        idleValues.Add(idleMinutes);
+        BrowserIdleCloseChoices =
+        [
+            .. idleValues.Select(minutes => new BrowserIdleCloseChoice(minutes, minutes == 0
+                ? Loc.Get("settings_browser_idle_never")
+                : Loc.Get("settings_browser_idle_minutes", minutes))),
+        ];
+        SelectedBrowserIdleClose = BrowserIdleCloseChoices.First(choice => choice.Minutes == idleMinutes);
         AlertTaskCompleted = config.Alerts?.TaskCompleted ?? true;
         AlertAwaitingConfirmation = config.Alerts?.AwaitingConfirmation ?? true;
         _initialAlertTaskCompleted = AlertTaskCompleted;
@@ -318,6 +333,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public bool SupportsShellSelection { get; }
 
     public bool SupportsEmbeddedBrowserView { get; }
+
+    public IReadOnlyList<BrowserIdleCloseChoice> BrowserIdleCloseChoices { get; }
 
     public IReadOnlyList<ShellChoice> ShellChoices { get; }
 
@@ -533,9 +550,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     // platform default collapses the section away, which selects the same backend.
     private WorkbenchBrowserConfig? BuildBrowserConfig()
     {
-        if (!SupportsEmbeddedBrowserView) return _config.Browser;
-        if (EmbeddedBrowserView == _initialEmbeddedBrowserView && _config.Browser is null) return null;
-        return (_config.Browser ?? new WorkbenchBrowserConfig()) with { EmbeddedView = EmbeddedBrowserView };
+        var idleMinutes = SelectedBrowserIdleClose?.Minutes
+            ?? _config.Browser?.EffectiveIdleCloseMinutes
+            ?? WorkbenchBrowserConfig.DefaultIdleCloseMinutes;
+        var idleChanged = idleMinutes != (_config.Browser?.EffectiveIdleCloseMinutes
+            ?? WorkbenchBrowserConfig.DefaultIdleCloseMinutes);
+        var embeddedChanged = SupportsEmbeddedBrowserView && EmbeddedBrowserView != _initialEmbeddedBrowserView;
+        if (!idleChanged && !embeddedChanged && _config.Browser is null) return null;
+        var browser = _config.Browser ?? new WorkbenchBrowserConfig();
+        if (SupportsEmbeddedBrowserView) browser = browser with { EmbeddedView = EmbeddedBrowserView };
+        if (idleChanged || browser.IdleCloseMinutes is not null)
+            browser = browser with { IdleCloseMinutes = idleMinutes };
+        return browser;
     }
 
     // Like the browser section, saving persists only the delta from the construction

@@ -60,7 +60,7 @@ public sealed class ShellSettingsTests
         {
             var config = new WorkbenchConfig([], Browser: new WorkbenchBrowserConfig(
                 EmbeddedView: false, ExecutablePath: "/opt/chrome", Headless: true,
-                AllowInsecureMockKeychain: allowInsecureMockKeychain));
+                AllowInsecureMockKeychain: allowInsecureMockKeychain, IdleCloseMinutes: 30));
             config.Save(path);
             var loaded = WorkbenchConfig.LoadOrDefault(path);
             Assert.Equal(config.Browser, loaded.Browser);
@@ -69,6 +69,7 @@ public sealed class ShellSettingsTests
             Assert.False(browser.GetProperty("embeddedView").GetBoolean());
             Assert.Equal("/opt/chrome", browser.GetProperty("executablePath").GetString());
             Assert.True(browser.GetProperty("headless").GetBoolean());
+            Assert.Equal(30, browser.GetProperty("idleCloseMinutes").GetInt32());
             if (allowInsecureMockKeychain is { } allowed)
                 Assert.Equal(allowed, browser.GetProperty("allowInsecureMockKeychain").GetBoolean());
         }
@@ -141,6 +142,38 @@ public sealed class ShellSettingsTests
             Assert.False((await settings.SaveAsync(path))!.Browser!.EmbeddedView);
             settings.EmbeddedBrowserView = true;
             Assert.Null((await settings.SaveAsync(path))!.Browser);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(null, 15)]
+    [InlineData(0, 0)]
+    [InlineData(-5, 0)]
+    [InlineData(1441, 1440)]
+    public void BrowserIdleClose_EffectiveValueIsClamped(int? configured, int expected) =>
+        Assert.Equal(expected, new WorkbenchBrowserConfig(IdleCloseMinutes: configured).EffectiveIdleCloseMinutes);
+
+    [Fact]
+    public async Task BrowserIdleClose_DefaultsToFifteenAndPersistsTheChoice()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"alcoler-browser-idle-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var settings = new SettingsViewModel(new WorkbenchConfig([]), [], isWindows: false);
+            Assert.Equal(15, settings.SelectedBrowserIdleClose!.Minutes);
+            Assert.Contains(settings.BrowserIdleCloseChoices, choice => choice.Minutes == 0);
+
+            settings.SelectedBrowserIdleClose = settings.BrowserIdleCloseChoices.Single(choice => choice.Minutes == 0);
+            var saved = (await settings.SaveAsync(path))!.Browser;
+            Assert.NotNull(saved);
+            Assert.Equal(0, saved.IdleCloseMinutes);
+
+            var loaded = WorkbenchConfig.LoadOrDefault(path);
+            Assert.Equal(new WorkbenchBrowserConfig(IdleCloseMinutes: 0), loaded.Browser);
         }
         finally
         {

@@ -65,11 +65,19 @@ public sealed record WorkbenchMcpServerConfig(
 
 // EmbeddedView selects the Windows browser backend: true embeds WebView2 in the app pane,
 // false (and every non-Windows platform) runs the headless external Chromium backend.
+// IdleCloseMinutes is the browser inactivity window; zero keeps browser sessions until app exit.
 public sealed record WorkbenchBrowserConfig(
     bool? EmbeddedView = null,
     string? ExecutablePath = null,
     bool? Headless = null,
-    bool? AllowInsecureMockKeychain = null);
+    bool? AllowInsecureMockKeychain = null,
+    int? IdleCloseMinutes = null)
+{
+    public const int DefaultIdleCloseMinutes = 15;
+
+    public int EffectiveIdleCloseMinutes =>
+        Math.Clamp(IdleCloseMinutes ?? DefaultIdleCloseMinutes, 0, 1440);
+}
 
 // Remote gates the LAN mobile-control gateway; a null or disabled section keeps it off.
 public sealed record WorkbenchRemoteConfig(
