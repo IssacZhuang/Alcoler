@@ -29,6 +29,7 @@ public sealed class ClipboardImagesTests
     [AvaloniaTheory]
     [InlineData("image/png")]
     [InlineData("PNG")]
+    [InlineData("public.png")]
     public async Task ReadAsync_ExposedPng_PreservesPayloadAndUsesSmallThumbnail(string format)
     {
         using var scope = UseImageDecoder();

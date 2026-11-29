@@ -417,6 +417,54 @@ public sealed class ImageViewerTests
         }
     }
 
+    [AvaloniaFact]
+    public async Task Viewer_RightClickCopiesFullResolutionImageAfterClosing()
+    {
+        using var source = SkiaSharp.SKImage.FromEncodedData(CreatePng(1200, 600));
+        using var jpeg = source.Encode(SkiaSharp.SKEncodedImageFormat.Jpeg, 100);
+        using var decoded = SkiaSharp.SKBitmap.Decode(jpeg);
+        Bitmap bitmap;
+        using (UseImageDecoder())
+            bitmap = ComposerImageAttachment.DecodeThumbnail(jpeg.ToArray(), "image/jpeg", 32_768);
+        var owner = new Window { Width = 900, Height = 600 };
+        owner.Show();
+        var clipboard = owner.Clipboard!;
+        try
+        {
+            var closed = ImageViewerOverlay.ShowAsync(owner, "copy.jpg", _ => Task.FromResult<Bitmap?>(bitmap));
+            var overlay = FindOverlay(owner);
+            await RenderAsync(owner);
+            var image = overlay.FindControl<Image>("PreviewImage")!;
+            Assert.InRange(image.Bounds.Width, 1, 1199);
+
+            Click(owner, image, MouseButton.Right);
+            var menu = Assert.IsType<ContextMenu>(image.ContextMenu);
+            Assert.True(menu.IsOpen);
+            var menuRoot = TopLevel.GetTopLevel(menu)!;
+            await RenderAsync(menuRoot);
+            var copy = Assert.Single(menu.GetVisualDescendants().OfType<MenuItem>());
+            Assert.Equal("Copy Image", copy.Header);
+            Click(menuRoot, copy);
+            Assert.False(menu.IsOpen);
+            Assert.False(closed.IsCompleted);
+
+            overlay.Close();
+            await closed;
+            using var scope = UseImageDecoder();
+            using var attachment = Assert.Single(await ComposerClipboardImages.ReadAsync(clipboard));
+            Assert.Equal("image/png", attachment.Image.MimeType);
+            using var copied = SkiaSharp.SKBitmap.Decode(Convert.FromBase64String(attachment.Image.Base64Data));
+            Assert.Equal(new PixelSize(1200, 600), new PixelSize(copied.Width, copied.Height));
+            Assert.Equal(decoded.GetPixel(0, 0), copied.GetPixel(0, 0));
+        }
+        finally
+        {
+            await clipboard.ClearAsync();
+            CloseOverlays(owner);
+            owner.Close();
+        }
+    }
+
     [AvaloniaTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -520,27 +568,27 @@ public sealed class ImageViewerTests
         }
     }
 
-    private static async Task RenderAsync(Window window)
+    private static async Task RenderAsync(TopLevel root)
     {
         Dispatcher.UIThread.RunJobs();
-        window.UpdateLayout();
-        var rendered = ElementComposition.GetElementVisual(window)!.Compositor.RequestCompositionBatchCommitAsync().Rendered;
+        root.UpdateLayout();
+        var rendered = ElementComposition.GetElementVisual(root)!.Compositor.RequestCompositionBatchCommitAsync().Rendered;
         Dispatcher.UIThread.RunJobs();
         AvaloniaHeadlessPlatform.ForceRenderTimerTick();
         await rendered.WaitAsync(TimeSpan.FromSeconds(5));
         Dispatcher.UIThread.RunJobs();
-        window.UpdateLayout();
+        root.UpdateLayout();
     }
 
-    private static void Click(Window window, Control control)
+    private static void Click(TopLevel root, Control control, MouseButton button = MouseButton.Left)
     {
-        var point = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), window)!.Value;
-        var hit = Assert.IsAssignableFrom<Visual>(window.InputHitTest(point));
+        var point = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), root)!.Value;
+        var hit = Assert.IsAssignableFrom<Visual>(root.InputHitTest(point));
         Assert.True(ReferenceEquals(hit, control) || hit.GetVisualAncestors().Contains(control)
             || control.GetVisualAncestors().Contains(hit));
-        window.MouseMove(point);
-        window.MouseDown(point, MouseButton.Left);
-        window.MouseUp(point, MouseButton.Left);
+        root.MouseMove(point);
+        root.MouseDown(point, button);
+        root.MouseUp(point, button);
         Dispatcher.UIThread.RunJobs();
     }
 

@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Alcoler.ViewModel;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
+using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 
 namespace Alcoler.Ui;
@@ -13,8 +14,21 @@ public static class ComposerClipboardImages
     [
         ("image/png", "image/png", "Clipboard image.png"),
         ("PNG", "image/png", "Clipboard image.png"),
+        ("public.png", "image/png", "Clipboard image.png"),
         ("image/jpeg", "image/jpeg", "Clipboard image.jpg"),
     ];
+
+    internal static async Task WriteAsync(IClipboard clipboard, Bitmap bitmap)
+    {
+        using var png = new MemoryStream();
+        bitmap.Save(png, quality: 100);
+        var data = new DataObject();
+        var format = OperatingSystem.IsWindows() ? "PNG" : OperatingSystem.IsMacOS() ? "public.png" : "image/png";
+        data.Set(format, png.ToArray());
+        await clipboard.SetDataObjectAsync(data);
+        if (OperatingSystem.IsWindows())
+            await clipboard.FlushAsync();
+    }
 
     public static Task<IReadOnlyList<ComposerImageAttachment>> ReadAsync(IClipboard clipboard)
     {

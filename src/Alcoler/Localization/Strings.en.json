@@ -276,6 +276,8 @@
 
   "imageviewer_actual_size": "Actual size",
   "imageviewer_close": "Close",
+  "imageviewer_copy_failed": "Could not copy the image.",
+  "imageviewer_copy_image": "Copy Image",
   "imageviewer_fit": "Fit",
   "imageviewer_fit_tooltip": "Fit image to window",
   "imageviewer_loading": "Loading image...",

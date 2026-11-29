@@ -38,10 +38,16 @@
       </Border>
       <Grid Grid.Row="1" Margin="24,8,24,24">
         <ScrollViewer x:Name="ImageScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
-          <Image x:Name="PreviewImage" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" />
+          <Image x:Name="PreviewImage" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <Image.ContextMenu>
+              <ContextMenu>
+                <MenuItem Header="{loc:Loc imageviewer_copy_image}" Click="OnCopyImageClick" />
+              </ContextMenu>
+            </Image.ContextMenu>
+          </Image>
         </ScrollViewer>
         <TextBlock x:Name="StatusLabel" Text="{loc:Loc imageviewer_loading}" HorizontalAlignment="Center" VerticalAlignment="Center"
-                   TextWrapping="Wrap" MaxWidth="560" Foreground="{DynamicResource AlcolerTextSecondary}" />
+                   IsHitTestVisible="False" TextWrapping="Wrap" MaxWidth="560" Foreground="{DynamicResource AlcolerTextSecondary}" />
       </Grid>
     </Grid>
   </Grid>

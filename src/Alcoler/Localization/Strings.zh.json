@@ -276,6 +276,8 @@
 
   "imageviewer_actual_size": "实际大小",
   "imageviewer_close": "关闭",
+  "imageviewer_copy_failed": "无法复制图片。",
+  "imageviewer_copy_image": "复制图片",
   "imageviewer_fit": "适应窗口",
   "imageviewer_fit_tooltip": "使图片适应窗口大小",
   "imageviewer_loading": "正在加载图片...",

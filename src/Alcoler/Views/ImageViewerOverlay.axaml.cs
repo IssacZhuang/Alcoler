@@ -1,5 +1,7 @@
+using System.Runtime.InteropServices;
 using Alcoler.Adapters.Storage;
 using Alcoler.Localization;
+using Alcoler.Ui;
 using Alcoler.ViewModel;
 using Avalonia;
 using Avalonia.Controls;
@@ -297,6 +299,26 @@ public partial class ImageViewerOverlay : UserControl
     }
 
     private void OnCloseClick(object? sender, RoutedEventArgs e) => Close();
+
+    private async void OnCopyImageClick(object? sender, RoutedEventArgs e)
+    {
+        if (_bitmap is not { } bitmap || _owner?.Clipboard is not { } clipboard)
+            return;
+        try
+        {
+            await ComposerClipboardImages.WriteAsync(clipboard, bitmap);
+            StatusLabel.IsVisible = false;
+        }
+        catch (Exception exception) when (exception is ExternalException or InvalidOperationException or IOException
+            or NotSupportedException or TimeoutException or UnauthorizedAccessException)
+        {
+            if (!_closed)
+            {
+                StatusLabel.Text = Loc.Get("imageviewer_copy_failed");
+                StatusLabel.IsVisible = true;
+            }
+        }
+    }
 
     private void OnBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
     {
