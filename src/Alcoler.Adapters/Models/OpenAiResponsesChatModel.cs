@@ -17,6 +17,8 @@ public sealed record OpenAiResponsesModelOptions(string Model, string ApiKey, st
     private static readonly ConcurrentDictionary<string, string> ResponsesUrls = new(StringComparer.Ordinal);
 
     public string ResponsesUrl => ResponsesUrls.GetOrAdd(BaseUrl, static url => $"{url.TrimEnd('/')}/responses");
+    public bool AudioWebSocket { get; init; } = Environment.GetEnvironmentVariable("ALCOLER_RESPONSES_AUDIO_WEBSOCKET") == "1";
+    internal bool IsOfficialApi => BaseUrl.TrimEnd('/').Equals("https://api.openai.com/v1", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class OpenAiResponsesChatModel(
@@ -33,6 +35,7 @@ public sealed class OpenAiResponsesChatModel(
     // expires and rotates; options.ApiKey is only a placeholder for the static path.
     private readonly Func<CancellationToken, ValueTask<string>>? _accessTokenSource = accessTokenSource;
 
+    internal ResponsesAudioFiles AudioFiles { get; init; } = new();
     private bool IsAccount => _accessTokenSource is not null;
 
     public ModelDescriptor Descriptor { get; } = new(providerId ?? "openai-responses", options.Model, options.Model,
@@ -58,9 +61,59 @@ public sealed class OpenAiResponsesChatModel(
                 yield break;
             }
         }
+        var media = new ResponsesMediaRequest();
+        ModelFailure? setupFailure = null;
+        HttpRequestMessage? handshake = null;
+        try
+        {
+            ModelRequestOptions.ValidateRequest(request, Descriptor.Properties, responsesMedia: true);
+            if (SupportsAudioInput || SupportsClientVideo)
+                await media.PrepareAsync(request, httpClient, options, AudioFiles, IsAccount, true, cancellationToken).ConfigureAwait(false);
+            if (media.UseSocket) handshake = BuildRequest(request, media, apiKey: apiKey);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidDataException or HttpRequestException or TimeoutException)
+        {
+            setupFailure = new ModelFailure(ModelFailureKind.InvalidRequest, ex.Message, Phase: ModelFailurePhase.RequestSetup);
+        }
+        if (setupFailure is not null)
+        {
+            yield return new ModelStreamFailed(setupFailure);
+            yield break;
+        }
+        if (handshake is not null)
+        {
+            using (handshake)
+            {
+                var state = new ResponsesStreamState();
+                var events = new List<ModelStreamEvent>();
+                await using var socket = ResponsesAudioSocket.RunAsync(handshake, media.SocketBody!, media.Buffers, cancellationToken).GetAsyncEnumerator();
+                while (!state.Terminal)
+                {
+                    events.Clear();
+                    try
+                    {
+                        if (!await socket.MoveNextAsync().ConfigureAwait(false))
+                            throw new InvalidDataException("Audio connection ended before the response completed.");
+                        state.Dispatch(socket.Current, null, events);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or JsonException or InvalidOperationException or KeyNotFoundException)
+                    {
+                        setupFailure = new ModelFailure(ModelFailureKind.InvalidRequest,
+                            ex is InvalidDataException ? ex.Message : "Invalid Responses audio event.", Phase: ModelFailurePhase.ResponseBody);
+                    }
+                    if (setupFailure is not null)
+                    {
+                        yield return new ModelStreamFailed(setupFailure);
+                        yield break;
+                    }
+                    foreach (var e in events) yield return e;
+                }
+            }
+            yield break;
+        }
         await foreach (var streamEvent in SsePump.RunAsync(
             httpClient,
-            () => BuildRequest(request, apiKey: apiKey),
+            () => BuildRequest(request, media, apiKey: apiKey),
             new ResponsesStreamState(),
             static (state, root, frame, events) => state.Dispatch(root, frame.Event, events),
             static (ex, statusCode) => new ModelFailure(
@@ -78,12 +131,29 @@ public sealed class OpenAiResponsesChatModel(
     }
 
     public bool SupportsNonStreamingGeneration => true;
+    public bool SupportsAudioInput => _requestProperties.SupportsAudio;
+    public bool SupportsAudioFiles => SupportsAudioInput && !IsAccount && options.IsOfficialApi;
+    public bool SupportsAudioToolResult => SupportsAudioInput;
+    public bool SupportsClientVideo => _requestProperties.SupportsVideo && _requestProperties.SupportsToolCall;
 
     public async ValueTask<IReadOnlyList<ModelStreamEvent>> GenerateAsync(ModelRequest request, CancellationToken cancellationToken)
     {
         if (!IsAccount)
         {
-            return await ModelHttpGeneration.SendAsync(httpClient, () => BuildRequest(request, stream: false), DecodeGeneration, cancellationToken);
+            var media = new ResponsesMediaRequest();
+            try
+            {
+                if (SupportsAudioInput || SupportsClientVideo)
+                {
+                    ModelRequestOptions.ValidateRequest(request, Descriptor.Properties, responsesMedia: true);
+                    await media.PrepareAsync(request, httpClient, options, AudioFiles, false, false, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidDataException or HttpRequestException or TimeoutException)
+            {
+                return [new ModelStreamFailed(new ModelFailure(ModelFailureKind.InvalidRequest, ex.Message, Phase: ModelFailurePhase.RequestSetup))];
+            }
+            return await ModelHttpGeneration.SendAsync(httpClient, () => BuildRequest(request, media, stream: false), DecodeGeneration, cancellationToken);
         }
         // The account channel requires streaming; non-streaming callers get the stream aggregated locally.
         List<ModelStreamEvent> events = [];
@@ -108,11 +178,11 @@ public sealed class OpenAiResponsesChatModel(
         return events;
     }
 
-    private HttpRequestMessage BuildRequest(ModelRequest request, bool stream = true, string? apiKey = null)
+    private HttpRequestMessage BuildRequest(ModelRequest request, ResponsesMediaRequest media, bool stream = true, string? apiKey = null)
     {
         var normalized = ReasoningHistoryNormalizer.Normalize(
             request.Messages, keepReasoning: true, Descriptor.Properties.SupportsImage, Descriptor);
-        ModelRequestOptions.ValidateRequest(request with { Messages = normalized }, Descriptor.Properties);
+        ModelRequestOptions.ValidateRequest(request with { Messages = normalized }, Descriptor.Properties, responsesMedia: true);
         var input = new List<object>();
         var reasoningItems = new Dictionary<string, Dictionary<string, object?>>();
         Dictionary<string, string>? encryptedReasoning = null;
@@ -157,6 +227,18 @@ public sealed class OpenAiResponsesChatModel(
                             ["image_url"] = $"data:{image.MimeType};base64,{image.Base64Data}",
                         });
                         break;
+                    case InputAudioBlock audio:
+                        text.Add(media.Audio(audio));
+                        break;
+                    case InputVideoReferenceBlock video:
+                        if (!SupportsClientVideo) throw new ArgumentException("Video reading requires client tool support.");
+                        if (!string.IsNullOrEmpty(video.FileName))
+                            text.Add(new Dictionary<string, object?> { ["type"] = "input_text", ["text"] = $"[Video: {Path.GetFileName(video.FileName)}]" });
+                        text.Add(new Dictionary<string, object?>
+                        {
+                            ["type"] = "input_video_reference", ["execution"] = "client", ["video_id"] = video.VideoId,
+                        });
+                        break;
                     case InputReasoningBlock reasoning when reasoning.EncryptedContent is not null ||
                         reasoning.ProviderItemId is { } replayId && encryptedReasoning?.ContainsKey(replayId) == true:
                         FlushText();
@@ -187,6 +269,10 @@ public sealed class OpenAiResponsesChatModel(
                             input.Add(item);
                         }
                         break;
+                    case InputToolCallBlock call when media.IsVideoCall(call):
+                        FlushText();
+                        input.Add(call.Input);
+                        break;
                     case InputToolCallBlock call:
                         FlushText();
                         input.Add(new Dictionary<string, object?>
@@ -199,12 +285,7 @@ public sealed class OpenAiResponsesChatModel(
                         break;
                     case InputToolResultBlock result:
                         FlushText();
-                        input.Add(new Dictionary<string, object?>
-                        {
-                            ["type"] = "function_call_output",
-                            ["call_id"] = result.Id.Value,
-                            ["output"] = result.Content,
-                        });
+                        input.Add(media.ToolOutput(result));
                         break;
                 }
             }
@@ -220,8 +301,9 @@ public sealed class OpenAiResponsesChatModel(
         };
         if (request.Tools.Any(t => t.ProviderNative is not null))
             throw new ArgumentException("Provider-native tools are not supported by this model API.");
-        if (request.Tools.Count > 0)
-            payload["tools"] = request.Tools.Select(t =>
+        if (request.Tools.Count > 0 || media.HasVideo)
+        {
+            var tools = request.Tools.Select(t =>
             {
                 var parameters = ModelRequestOptions.ToolSchema(t.InputSchema, Descriptor.Properties);
                 var tool = new Dictionary<string, object?>
@@ -233,7 +315,11 @@ public sealed class OpenAiResponsesChatModel(
                 };
                 if (!ModelRequestOptions.SupportsStrictSchema(parameters)) tool["strict"] = false;
                 return tool;
-            }).ToArray();
+            }).ToList();
+            if (media.HasVideo)
+                tools.Add(new Dictionary<string, object?> { ["type"] = "video_read", ["execution"] = "client" });
+            payload["tools"] = tools;
+        }
         var body = ModelRequestOptions.Prepare(payload, _requestProperties, request.Options, "max_output_tokens", DefaultMaxTokens);
         (string? SessionId, string? ThreadId) affinityHeaders = (null, null);
         if (IsAccount)
@@ -243,7 +329,7 @@ public sealed class OpenAiResponsesChatModel(
         }
         var httpRequest = new HttpRequestMessage(HttpMethod.Post, options.ResponsesUrl)
         {
-            Content = ModelRequestOptions.CreateContent(body, _requestProperties.SupportsGzipRequests),
+            Content = media.Content(body, _requestProperties.SupportsGzipRequests),
         };
         httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey ?? options.ApiKey);
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(stream ? "text/event-stream" : "application/json"));
@@ -379,7 +465,9 @@ public sealed class OpenAiResponsesChatModel(
                             "rate_limit_exceeded" => ModelFailureKind.RateLimited,
                             "invalid_api_key" => ModelFailureKind.AuthenticationFailed,
                             "context_length_exceeded" => ModelFailureKind.ContextOverflow,
-                            "invalid_request_error" or "invalid_value" => ModelFailureKind.InvalidRequest,
+                            "invalid_request_error" or "invalid_value" or "audio_too_large" or "video_too_large"
+                                or "invalid_audio" or "invalid_video" or "subscription_sharing_unsupported_capability"
+                                => ModelFailureKind.InvalidRequest,
                             _ => ModelFailureKind.ProviderError,
                         }, message, code, Phase: ModelFailurePhase.ResponseBody)));
                         break;
@@ -530,7 +618,32 @@ public sealed class OpenAiResponsesChatModel(
 
         private void ItemContent(JsonElement item, string id, List<ModelStreamEvent> events)
         {
-            var reasoning = String(item, "type") == "reasoning";
+            var type = String(item, "type");
+            if (type is "video_metadata_call" or "video_read_call")
+            {
+                var execution = String(item, "execution");
+                if ((execution != "client" && !(type == "video_read_call" && execution is null))
+                    || String(item, "file_id") is not null || String(item, "call_id") is not { Length: > 0 } callId
+                    || String(item, "video_id") is not { Length: > 0 }
+                    || type == "video_read_call" && String(item, "status") != "completed")
+                    throw new JsonException("Invalid client video call.");
+                var key = $"video:{callId}";
+                if (_tools.ContainsKey(key)) return;
+                var name = type == "video_metadata_call" ? VideoReadOutput.MetadataTool : VideoReadOutput.ReadTool;
+                var tool = new OpenTool(new ToolCallId(callId), name);
+                _tools.Add(key, tool);
+                events.Add(new ModelToolInputStarted(tool.Id, name));
+                var arguments = item.GetRawText();
+                if (execution is null)
+                {
+                    var replay = System.Text.Json.Nodes.JsonNode.Parse(arguments)!.AsObject();
+                    replay["execution"] = "client";
+                    arguments = replay.ToJsonString();
+                }
+                FinishTool(tool, arguments, events);
+                return;
+            }
+            var reasoning = type == "reasoning";
             if (reasoning)
                 TextDelta(ItemTextKey(id, reasoning: true, 0), "", reasoning: true, events);
             if (item.TryGetProperty(reasoning ? "summary" : "content", out var content) && content.ValueKind == JsonValueKind.Array)

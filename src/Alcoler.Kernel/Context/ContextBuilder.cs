@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Alcoler.Contracts.Conversation;
 using Alcoler.Contracts.Models;
 using Alcoler.Contracts.Projections;
@@ -23,10 +24,15 @@ public sealed record ContextAssemblyInput(
     IReadOnlyDictionary<string, MediaPayload>? Media = null,
     bool InlineToolResultImages = false,
     bool UseMidConversationSystem = false,
-    ModelCacheAffinity? CacheAffinity = null);
+    ModelCacheAffinity? CacheAffinity = null,
+    bool InlineToolResultAudio = false);
 
 /// <summary>An artifact hydrated for provider replay, keyed by artifact URI.</summary>
-public sealed record MediaPayload(string MimeType, string Base64Data, string? FileName = null);
+public sealed record MediaPayload(string MimeType, string Base64Data, string? FileName = null, MediaInfo? Info = null)
+{
+    public Func<CancellationToken, ValueTask<Stream?>>? OpenRead { get; init; }
+    internal string? LatestSegmentCall { get; init; }
+}
 
 public sealed record AssembledContext(
     ModelRequest Request,
@@ -41,36 +47,41 @@ public static class ContextBuilder
     public static AssembledContext Assemble(ContextAssemblyInput input) =>
         AssembleCore(input, out _);
 
-    internal static Dictionary<string, MediaPayload>? DescribeMedia(IReadOnlyList<ConversationMessage> history)
+    internal static Dictionary<string, MediaPayload>? DescribeMedia(
+        IReadOnlyList<ConversationMessage> history, bool audio = false, bool video = false)
     {
         Dictionary<string, MediaPayload>? media = null;
-        foreach (var message in history)
+        for (var i = history.Count - 1; i >= 0; i--)
         {
-            foreach (var part in message.Parts)
+            foreach (var part in history[i].Parts)
             {
                 switch (part)
                 {
                     case ToolResultPart result:
                         foreach (var block in result.Content)
-                        {
-                            if (block is ToolResultMedia image)
-                                Add(image.ArtifactUri, image.MimeType, image.FileName);
-                        }
+                            if (block is ToolResultMedia item)
+                                Add(item.ArtifactUri, item.MimeType, item.FileName, item.MediaInfo, result.ToolCallId.Value);
                         break;
-                    case FilePart file:
-                        Add(file.ArtifactUri, file.MimeType, file.FileName);
+                    case FilePart { ProviderReady: true } file:
+                        Add(file.ArtifactUri, file.MimeType, file.FileName, file.MediaInfo);
                         break;
                 }
             }
         }
         return media;
 
-        void Add(string uri, string mimeType, string? fileName)
+        void Add(string uri, string mimeType, string? fileName, MediaInfo? info, string? callId = null)
         {
-            if (ModelImageFormats.CanonicalMimeType(mimeType) is not { } canonicalMimeType)
-                return;
+            var type = ModelImageFormats.CanonicalMimeType(mimeType);
+            if (type is null && video && mimeType == VideoReadOutput.MimeType)
+                type = mimeType;
+            if (type is null && (audio || video) && MediaFormats.CanonicalMimeType(mimeType) is { } av
+                && (av.StartsWith("audio/", StringComparison.Ordinal) ? audio : video))
+                type = av;
+            if (type is null) return;
             media ??= new Dictionary<string, MediaPayload>(StringComparer.Ordinal);
-            media.TryAdd(uri, new MediaPayload(canonicalMimeType, string.Empty, fileName));
+            media.TryAdd(uri, new MediaPayload(type, string.Empty, fileName, info)
+                { LatestSegmentCall = type == VideoReadOutput.MimeType ? callId : null });
         }
     }
 
@@ -140,13 +151,14 @@ public static class ContextBuilder
 
         var lastNonSystemIndex = -1;
         long historyCharacters = 0;
+        var video = new VideoReplay();
         foreach (var message in ProjectHistory(input.History, input.UseMidConversationSystem))
         {
-            foreach (var projected in Project(message, input.Media, input.InlineToolResultImages))
+            foreach (var projected in Project(message, input.Media, input.InlineToolResultImages, input.InlineToolResultAudio, video))
             {
                 messages.Add(projected);
                 var measured = meter.MeasureMessage(projected);
-                historyCharacters += measured.Characters;
+                historyCharacters += measured.Characters + 3L * MediaBudget.Tokens(projected);
                 totalTokens += measured.Tokens;
                 if (projected.Role != MessageRole.System)
                     lastNonSystemIndex = messages.Count - 1;
@@ -351,12 +363,46 @@ public static class ContextBuilder
             : body;
     }
 
+    // Native video calls are not functions. Without their source, both halves must be projected as text.
+    internal sealed class VideoReplay
+    {
+        private HashSet<string>? _sources;
+        private HashSet<string>? _omitted;
+
+        public bool Apply(List<ModelContentBlock> blocks)
+        {
+            var changed = false;
+            for (var i = 0; i < blocks.Count; i++)
+            {
+                switch (blocks[i])
+                {
+                    case InputVideoReferenceBlock reference:
+                        (_sources ??= new(StringComparer.Ordinal)).Add(reference.VideoId);
+                        break;
+                    case InputToolCallBlock { Name: VideoReadOutput.ReadTool or VideoReadOutput.MetadataTool } call:
+                        if (call.Input.ValueKind == JsonValueKind.Object && call.Input.TryGetProperty("video_id", out var id)
+                            && id.ValueKind == JsonValueKind.String && _sources?.Contains(id.GetString()!) == true)
+                            break;
+                        (_omitted ??= new(StringComparer.Ordinal)).Add(call.Id.Value);
+                        blocks[i] = new InputTextBlock("[Video inspection omitted: source unavailable.]");
+                        changed = true;
+                        break;
+                    case InputToolResultBlock result when _omitted?.Remove(result.Id.Value) == true:
+                        blocks[i] = new InputTextBlock(result.Content.Length > 0 ? result.Content : VideoReadOutput.Unavailable);
+                        changed = true;
+                        break;
+                }
+            }
+            return changed;
+        }
+    }
+
     internal static IEnumerable<ModelInputMessage> Project(
         ConversationMessage message, IReadOnlyDictionary<string, MediaPayload>? media = null,
-        bool inlineToolResultImages = false)
+        bool inlineToolResultImages = false, bool inlineToolResultAudio = false, VideoReplay? video = null)
     {
         var blocks = new List<ModelContentBlock>();
-        var images = new List<InputImageBlock>();
+        var followUp = new List<ModelContentBlock>();
         foreach (var part in message.Parts)
         {
             switch (part)
@@ -374,25 +420,18 @@ public static class ContextBuilder
                     blocks.Add(new InputToolCallBlock(call.ToolCallId, call.ToolName, call.Input));
                     break;
                 case ToolResultPart result:
-                    var resultImages = inlineToolResultImages ? [] : images;
-                    var projectedResult = ProjectToolResult(result, media, resultImages);
-                    blocks.Add(inlineToolResultImages && resultImages.Count > 0
-                        ? projectedResult with { Images = resultImages }
-                        : projectedResult);
+                    blocks.Add(ProjectToolResult(result, media, followUp, inlineToolResultImages, inlineToolResultAudio));
                     break;
                 case AttachmentPart attachment when attachment.ProviderVisible:
                     blocks.Add(new InputTextBlock(attachment.Content));
                     break;
                 case FilePart file when file.ProviderReady:
-                    if (TryHydrateImage(file.ArtifactUri, file.MimeType, media) is { } fileImage)
-                        blocks.Add(fileImage);
-                    else
-                        blocks.Add(new InputTextBlock($"[media file: {file.FileName ?? file.ArtifactUri}]"));
+                    blocks.Add(ProjectMedia(file.ArtifactUri, file.MimeType, file.FileName, media));
                     break;
             }
         }
 
-        if (blocks.Count == 0 && images.Count == 0)
+        if (blocks.Count == 0 && followUp.Count == 0)
         {
             // The reference repairs empty assistant content to a visible placeholder so
             // turn boundaries survive in the replayed transcript.
@@ -403,45 +442,65 @@ public static class ContextBuilder
             }
             yield break;
         }
+        video?.Apply(blocks);
+        video?.Apply(followUp);
         if (blocks.Count > 0)
             yield return new ModelInputMessage(message.Role, blocks,
                 ProviderId: message.ProviderId, ModelId: message.ModelId);
-        if (images.Count > 0)
-            yield return new ModelInputMessage(MessageRole.User, [.. images]);
+        if (followUp.Count > 0)
+            yield return new ModelInputMessage(MessageRole.User, followUp);
     }
 
-    private static InputToolResultBlock ProjectToolResult(
-        ToolResultPart result,
-        IReadOnlyDictionary<string, MediaPayload>? media,
-        List<InputImageBlock> images)
+    private static InputToolResultBlock ProjectToolResult(ToolResultPart result,
+        IReadOnlyDictionary<string, MediaPayload>? media, List<ModelContentBlock> followUp, bool inlineImages, bool inlineAudio)
     {
         var text = new List<string>();
+        List<InputImageBlock>? images = null;
+        List<InputAudioBlock>? audio = null;
+        VideoReadOutput? video = null;
         foreach (var block in result.Content)
         {
-            switch (block)
+            if (block is ToolResultText value) text.Add(value.Text);
+            if (block is not ToolResultMedia item) continue;
+            if (item.MimeType == VideoReadOutput.MimeType)
             {
-                case ToolResultText textBlock:
-                    text.Add(textBlock.Text);
-                    break;
-                case ToolResultMedia mediaBlock:
-                    if (TryHydrateImage(mediaBlock.ArtifactUri, mediaBlock.MimeType, media) is { } image)
-                        images.Add(image);
-                    else
-                        text.Add($"[media file: {mediaBlock.FileName ?? mediaBlock.ArtifactUri}]");
-                    break;
+                if (media?.GetValueOrDefault(item.ArtifactUri) is not { } payload)
+                    text.Add(VideoReadOutput.Unavailable);
+                else if (payload.LatestSegmentCall is { } latest && latest != result.ToolCallId.Value)
+                    text.Add("[Identical video segment included in a later result.]");
+                else
+                    video = new VideoReadOutput(payload.Info) { OpenRead = payload.OpenRead, ArtifactUri = item.ArtifactUri };
+                continue;
+            }
+            var projected = ProjectMedia(item.ArtifactUri, item.MimeType, item.FileName, media);
+            switch (projected)
+            {
+                case InputTextBlock fallback: text.Add(fallback.Text); break;
+                case InputImageBlock image when inlineImages: (images ??= []).Add(image); break;
+                case InputAudioBlock clip when inlineAudio: (audio ??= []).Add(clip); break;
+                default: followUp.Add(projected); break;
             }
         }
-        return new InputToolResultBlock(result.ToolCallId, string.Join("\n", text), result.IsError);
+        return new InputToolResultBlock(result.ToolCallId, string.Join("\n", text), result.IsError, images, audio, video);
     }
 
-    private static InputImageBlock? TryHydrateImage(
-        string artifactUri, string mimeType, IReadOnlyDictionary<string, MediaPayload>? media)
+    private static ModelContentBlock ProjectMedia(string uri, string mimeType, string? fileName, IReadOnlyDictionary<string, MediaPayload>? media)
     {
-        if (media is null || !media.TryGetValue(artifactUri, out var payload))
-            return null;
-        var finalMimeType = payload.MimeType is { Length: > 0 } ? payload.MimeType : mimeType;
-        return ModelImageFormats.CanonicalMimeType(finalMimeType) is { } canonicalMimeType
-            ? new InputImageBlock(canonicalMimeType, payload.Base64Data)
-            : null;
+        if (media?.GetValueOrDefault(uri) is { } payload)
+        {
+            var type = payload.MimeType is { Length: > 0 } ? payload.MimeType : mimeType;
+            if (ModelImageFormats.CanonicalMimeType(type) is { } image)
+                return new InputImageBlock(image, payload.Base64Data);
+            if (MediaFormats.CanonicalMimeType(type) is { } av)
+            {
+                if (av.StartsWith("audio/", StringComparison.Ordinal))
+                    return new InputAudioBlock(av, payload.Base64Data, payload.Info) { OpenRead = payload.OpenRead, ArtifactUri = uri };
+                return new InputVideoReferenceBlock(InputVideoReferenceBlock.IdFor(uri), fileName, payload.Info)
+                    { OpenRead = payload.OpenRead, ArtifactUri = uri };
+            }
+        }
+        return MediaFormats.CanonicalMimeType(mimeType) is not null
+            ? new InputTextBlock($"[Media unavailable for this model or request budget: {fileName ?? mimeType}]")
+            : new InputTextBlock($"[media file: {fileName ?? uri}]");
     }
 }

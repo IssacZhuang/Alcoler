@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { forkSession, getSlashCatalog, getTurnDetails, getRowDetails } from '../../../src/Alcoler.Remote/wwwroot/api.js';
+import { forkSession, getSlashCatalog, getTurnDetails, getRowDetails, sendCommand } from '../../../src/Alcoler.Remote/wwwroot/api.js';
 
 const originalFetch = globalThis.fetch;
 const originalStorage = globalThis.localStorage;
@@ -19,6 +19,41 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   if (originalStorage === undefined) delete globalThis.localStorage;
   else globalThis.localStorage = originalStorage;
+});
+
+test('legacy commands and image-only sends remain authenticated JSON', async () => {
+  const image = { mimeType: 'image/jpeg', base64Data: 'AQID' };
+  for (const command of [{ $type: 'stop' }, { $type: 'send_text', images: [image] }]) {
+    await sendCommand('sess_old', command);
+    const { options } = requests.at(-1);
+    assert.equal(options.headers['Content-Type'], 'application/json');
+    assert.equal(options.headers.Authorization, 'Bearer paired-device-token');
+    assert.deepEqual(JSON.parse(options.body), command);
+  }
+});
+
+test('media sends put only the legacy command in JSON and preserve named binary files in FormData', async () => {
+  const command = { $type: 'send_text', commandId: 'cmd', baseRevision: 3, sessionId: 's/1', text: '',
+    images: [{ mimeType: 'image/png', base64Data: 'AQID' }] };
+  const media = [
+    { fileName: 'talk.WAV', mimeType: 'audio/wav', blob: new Blob(['talk'], { type: 'audio/x-wav' }) },
+    { fileName: 'movie.mp4', mimeType: 'video/mp4', blob: new Blob([Uint8Array.of(0, 255, 42)], { type: 'video/mp4' }) },
+  ];
+  await sendCommand('s/1', { ...command, media });
+  const { url, options } = requests[0];
+  assert.equal(url, '/api/sessions/s%2F1/commands');
+  assert.equal(options.headers.Authorization, 'Bearer paired-device-token');
+  assert.equal(options.headers['Content-Type'], undefined);
+  assert.equal(options.method, 'POST');
+  assert.ok(options.body instanceof FormData);
+  assert.deepEqual([...options.body.keys()], ['command', 'media', 'media']);
+  assert.deepEqual(JSON.parse(options.body.get('command')), command);
+  const files = options.body.getAll('media');
+  for (let i = 0; i < files.length; i++) {
+    assert.equal(files[i].name, media[i].fileName);
+    assert.equal(files[i].type, media[i].mimeType);
+    assert.deepEqual(await files[i].arrayBuffer(), await media[i].blob.arrayBuffer());
+  }
 });
 
 test('draft discovery encodes workspace roots and uses authenticated uncached requests', async () => {
@@ -435,7 +470,7 @@ test('service worker never caches native credential-bearing artifact GETs, inclu
   }
 });
 
-test('service worker v19 installs the current shell and removes older caches on activation', async () => {
+test('service worker v20 installs the media shell and removes older caches on activation', async () => {
   const handlers = new Map(), opened = [], removed = [], shell = [];
   const source = readFileSync(new URL('../../../src/Alcoler.Remote/wwwroot/sw.js', import.meta.url), 'utf8');
   let skipped = 0, claimed = 0;
@@ -445,19 +480,19 @@ test('service worker v19 installs the current shell and removes older caches on 
       skipWaiting: async () => skipped++, clients: { claim: async () => claimed++ } },
     caches: {
       open: async name => { opened.push(name); return { addAll: async paths => shell.push(...paths) }; },
-      keys: async () => ['alcoler-shell-v16', 'alcoler-shell-v17', 'alcoler-shell-v18', 'alcoler-shell-v19'],
+      keys: async () => ['alcoler-shell-v17', 'alcoler-shell-v18', 'alcoler-shell-v19', 'alcoler-shell-v20'],
       delete: async name => { removed.push(name); return true; },
     },
   });
   let work;
   handlers.get('install')({ waitUntil: promise => { work = promise; } });
   await work;
-  assert.deepEqual(opened, ['alcoler-shell-v19']);
+  assert.deepEqual(opened, ['alcoler-shell-v20']);
   assert.equal(skipped, 1);
   for (const asset of ['./app.js', './api.js', './ws.js', './render.js', './index.html', './styles.css']) assert.ok(shell.includes(asset));
   assert.equal(shell.some(path => path.startsWith('/api')), false);
   handlers.get('activate')({ waitUntil: promise => { work = promise; } });
   await work;
-  assert.deepEqual(removed, ['alcoler-shell-v16', 'alcoler-shell-v17', 'alcoler-shell-v18']);
+  assert.deepEqual(removed, ['alcoler-shell-v17', 'alcoler-shell-v18', 'alcoler-shell-v19']);
   assert.equal(claimed, 1);
 });

@@ -42,9 +42,9 @@ public abstract record ToolResultBlock;
 
 public sealed record ToolResultText(string Text) : ToolResultBlock;
 
-public sealed record ToolResultMedia(string ArtifactUri, string MimeType, string? FileName = null) : ToolResultBlock;
+public sealed record ToolResultMedia(string ArtifactUri, string MimeType, string? FileName = null, Models.MediaInfo? MediaInfo = null) : ToolResultBlock;
 
-public sealed record FilePart(PartId Id, string ArtifactUri, string MimeType, string? FileName = null, bool ProviderReady = true) : MessagePart(Id);
+public sealed record FilePart(PartId Id, string ArtifactUri, string MimeType, string? FileName = null, bool ProviderReady = true, Models.MediaInfo? MediaInfo = null) : MessagePart(Id);
 
 public enum AttachmentKind
 {

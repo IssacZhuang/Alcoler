@@ -84,8 +84,10 @@ public sealed partial class DraftConversationViewModel : ObservableObject, IComp
 
     internal void RestoreModelSelection(ModelSelection selection)
     {
-        _selection = _configuredModel is { } model && model.ProviderId == selection.ProviderId && model.ModelId == selection.ModelId
-            ? model.NormalizeSelection(selection) : selection;
+        var model = _configuredModel?.ProviderId == selection.ProviderId && _configuredModel.ModelId == selection.ModelId
+            ? _configuredModel : null;
+        _selection = model?.NormalizeSelection(selection) ?? selection;
+        Composer.ConfigureAttachments(model);
         _configuringModel = true;
         try
         {
@@ -122,6 +124,7 @@ public sealed partial class DraftConversationViewModel : ObservableObject, IComp
         if (fallback is null)
         {
             _configuredModel = null;
+            Composer.ConfigureAttachments(null);
             _selection = null;
             ModelText = Loc.Get("composer_default_model");
             ThoughtLevels = [];
@@ -146,6 +149,7 @@ public sealed partial class DraftConversationViewModel : ObservableObject, IComp
     public void ConfigureModel(ModelChoice choice, bool useDefaultReasoning = false)
     {
         _configuredModel = choice;
+        Composer.ConfigureAttachments(choice);
         _configuringModel = true;
         try
         {

@@ -148,6 +148,61 @@ public sealed class ArtifactEndpointTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Artifact_StreamLoaderOwnsOriginals_AndRangesOnlySeekableStreams(bool seekable)
+    {
+        var harness = new StreamingGatewayHarness(seekable);
+        await harness.InitializeAsync();
+        try
+        {
+            var (_, token) = await harness.PairAsync();
+            var path = $"api/artifacts?uri={Uri.EscapeDataString(ArtifactGatewayHarness.KnownArtifactUri)}&mime=video%2Fmp4";
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{path}&token={Uri.EscapeDataString(token)}");
+            request.Headers.Range = new RangeHeaderValue(1, 3);
+            using var response = await harness.Client.SendAsync(request);
+            Assert.Equal(seekable ? HttpStatusCode.PartialContent : HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("video/mp4", response.Content.Headers.ContentType?.MediaType);
+            var bytes = ArtifactGatewayHarness.KnownArtifactBytes;
+            Assert.Equal(seekable ? $"bytes 1-3/{bytes.Length}" : null, response.Content.Headers.ContentRange?.ToString());
+            Assert.Equal(seekable ? bytes[1..4] : bytes, await response.Content.ReadAsByteArrayAsync());
+            await harness.Stream.Closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(harness.Stream.CanRead);
+            using var missing = await harness.GetWithTokenAsync("api/artifacts?uri=alcoler-artifact://s/missing", token);
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        }
+        finally
+        {
+            await harness.DisposeAsync();
+        }
+    }
+
+    private sealed class StreamingGatewayHarness(bool seekable) : GatewayHarness
+    {
+        public TestStream Stream { get; } = new(seekable);
+
+        protected override RemoteGatewayOptions CreateOptions(int port) => new()
+        {
+            Runtime = () => Runtime,
+            DataDirectory = DataDirectory,
+            Port = port,
+            ArtifactStreamLoader = (uri, _) => ValueTask.FromResult<Stream?>(uri == ArtifactGatewayHarness.KnownArtifactUri ? Stream : null),
+        };
+    }
+
+    private sealed class TestStream(bool seekable) : MemoryStream(ArtifactGatewayHarness.KnownArtifactBytes, writable: false)
+    {
+        public TaskCompletionSource Closed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override bool CanSeek => seekable && base.CanSeek;
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            Closed.TrySetResult();
+        }
+    }
+
     [Fact]
     public async Task Artifact_WithoutMime_DefaultsToOctetStream()
     {

@@ -9,6 +9,7 @@ using Alcoler.Contracts.Projections;
 using Alcoler.Contracts.Sessions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.WebUtilities;
 using SessionOptions = Alcoler.Contracts.Sessions.SessionOptions;
 
 namespace Alcoler.Remote;
@@ -239,19 +240,41 @@ internal static class GatewayEndpoints
             ConversationCommand? command;
             try
             {
-                command = await JsonSerializer.DeserializeAsync<ConversationCommand>(
-                    context.Request.Body, GatewayJson.Options, cancellationToken);
+                var reader = CommandUpload.OpenMultipart(context);
+                var body = context.Request.Body;
+                if (reader is not null)
+                {
+                    var section = await reader.ReadNextSectionAsync(cancellationToken);
+                    if (section?.AsFormDataSection()?.Name != "command")
+                        return GatewayJson.Error(400, "bad_request", "command");
+                    body = section.Body;
+                }
+                command = await JsonSerializer.DeserializeAsync<ConversationCommand>(body, GatewayJson.Options, cancellationToken);
+                if (command is null)
+                    return GatewayJson.Error(400, "bad_request", "command");
+                if (!string.Equals(command.SessionId.Value, sessionId, StringComparison.Ordinal))
+                    return GatewayJson.Error(400, "session_mismatch");
+                if (command is SendTextCommand { Media.Count: > 0 })
+                    return GatewayJson.Error(400, "bad_request", "Media must be uploaded as multipart files.");
+                if (reader is not null)
+                {
+                    if (command is not SendTextCommand send)
+                        return GatewayJson.Error(400, "bad_request", "command");
+                    command = await CommandUpload.BindAsync(context, reader, send, cancellationToken);
+                }
             }
-            catch (Exception ex) when (ex is JsonException or NotSupportedException)
+            catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
             {
-                // A missing discriminator surfaces as NotSupportedException; an
-                // unknown one as JsonException. Both are malformed client input.
-                command = null;
+                return GatewayJson.Error(413, "payload_too_large", "Attachment size or count limit exceeded.");
             }
-            if (command is null)
+            catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status415UnsupportedMediaType)
+            {
+                return GatewayJson.Error(415, "unsupported_media_type", ex.Message);
+            }
+            catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidDataException or IOException)
+            {
                 return GatewayJson.Error(400, "bad_request", "command");
-            if (!string.Equals(command.SessionId.Value, sessionId, StringComparison.Ordinal))
-                return GatewayJson.Error(400, "session_mismatch");
+            }
             var ack = await state.Options.Runtime().SubmitAsync(command, cancellationToken);
             state.Audit.Write(
                 "command",

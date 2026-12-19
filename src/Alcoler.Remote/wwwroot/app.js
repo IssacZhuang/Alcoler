@@ -10,7 +10,7 @@ import {
   rowForElement,
 } from './render.js';
 import { SessionList, sessionListErrorMessage } from './session-list.js';
-import { Composer, blobToBase64 } from './composer.js';
+import { Composer, restoreAttachment } from './composer.js';
 import { QueuedMessages } from './queue.js';
 import { prepareSubmission } from './submission.js';
 import { icon, uuid, copyText, workspaceTail } from './util.js';
@@ -359,6 +359,7 @@ function route() {
 }
 
 function setShellRoute(name) {
+  if (name !== 'draft') shell?.draftComposer?.pausePreviews?.();
   const shellEl = $('shell');
   if (shellEl) shellEl.dataset.route = name;
 }
@@ -704,11 +705,29 @@ function setDraftSending(sh, sending) {
   if (sh.draftComposer) sh.draftComposer.setDisabled(sending);
 }
 
+function draftFiles(items) {
+  return (Array.isArray(items) ? items : []).map(({ mimeType, base64Data, fileName, blob }) =>
+    blob ? { mimeType, fileName, blob } : { mimeType: mimeType || 'image/jpeg', base64Data });
+}
+
+function attachFiles(command, files) {
+  const images = files.filter(file => file.base64Data);
+  const media = files.filter(file => file.blob);
+  if (images.length) command.images = images;
+  if (media.length) command.media = media;
+}
+
+function deliveryError(error) {
+  if (error?.status === 413) return 'Attachment size or count limit exceeded.';
+  if (error?.status === 415) return error.message || 'Unsupported attachment format.';
+  return null;
+}
+
 async function sendDraft(sh, text, images, modelSelection) {
   if (sh.draftSending) return;
   let message = String(text || '').trim();
-  const imageList = Array.isArray(images) ? images : [];
-  if (!message && !imageList.length) return;
+  const files = draftFiles(images);
+  if (!message && !files.length) return;
   const workspaceRoot = sh.draftWorkspace;
   hideDraftError();
   sh.draftSending = true;
@@ -755,9 +774,6 @@ async function sendDraft(sh, text, images, modelSelection) {
     }
 
     sessionTitles.set(handle.id, String(handle.title || '').trim() || 'Session');
-    const uploads = imageList
-      .map(image => ({ mimeType: image.mimeType || 'image/jpeg', base64Data: image.base64Data || '' }))
-      .filter(image => image.base64Data);
     const command = {
       $type: 'send_text',
       commandId: uuid(),
@@ -767,7 +783,8 @@ async function sendDraft(sh, text, images, modelSelection) {
       planEnabled: sh.draftPlanEnabled,
     };
     if (modelSelection) command.modelSelection = modelSelection;
-    if (uploads.length) command.images = uploads;
+    attachFiles(command, files);
+    if (command.media) sh.draftComposer.showTransfer();
 
     let ack = null;
     let sendError = null;
@@ -795,9 +812,9 @@ async function sendDraft(sh, text, images, modelSelection) {
     const literalText = sh.draftLiteralText;
     const restorableImages = sh.draftComposer.takeImages();
     sh.draftComposer.setText('');
-    const error = sendError?.status === 0
+    const error = ack?.rejectionReason || deliveryError(sendError) || (sendError?.status === 0
       ? 'Could not reach the desktop app. Your message was restored here so you can retry.'
-      : 'The desktop did not accept the message. It was restored here so you can retry.';
+      : 'The desktop did not accept the message. It was restored here so you can retry.');
     navigateToSession(handle.id, {
       text: message, images: restorableImages, modelSelection, error, literalText,
       intent: { mode: null, planEnabled, modelSelection, delivery: 'Queue', workflows },
@@ -1173,47 +1190,50 @@ function startConversation(sh, id, restore) {
       showActionError('Send or clear the current draft before rewinding a message.');
       return;
     }
+    if (composer.disabled) return;
     st.rewinding = true;
     button.disabled = true;
-    let ack = null;
+    composer.setDisabled(true);
     try {
-      ack = await api.sendCommand(id, {
+      const ack = await api.sendCommand(id, {
         $type: 'rewind_conversation',
         commandId: uuid(),
         sessionId: id,
         baseRevision: st.revision,
         targetMessageId: user.rowId,
       });
-    } catch { /* ack stays null and the banner reports the failure */ }
-    if (st.disposed || convo !== st) return;
-    st.rewinding = false;
-    button.disabled = false;
-    applyAckRevision(st, ack);
-    if (!ack?.accepted) {
-      showActionError(ack?.rejectionReason || 'The message could not be rewound.');
-      return;
-    }
-    const text = typeof user.text === 'string' ? user.text : '';
-    composer.setText(text);
-    st.restoreError = '';
-    st.updateConn();
-    scheduleListRefresh(400);
-    const sources = Array.isArray(user.images) ? user.images : [];
-    if (!sources.length) return;
-    const restored = [];
-    let lost = 0;
-    for (const image of sources) {
-      try {
-        const blob = await api.artifactBlob(image.artifactUri, image.mimeType);
-        restored.push({ mimeType: image.mimeType || 'image/jpeg', base64Data: await blobToBase64(blob) });
-      } catch { lost++; }
-    }
-    if (st.disposed || convo !== st) return;
-    if (composer.getText() !== text || composer.getImages().length > 0) return;
-    composer.setImages(restored);
-    if (lost) {
-      st.restoreError = `${lost} rewound image${lost === 1 ? ' was' : 's were'} not restored because the artifact is unavailable.`;
-      st.updateConn();
+      if (shell !== sh) return;
+      applyAckRevision(st, ack);
+      if (!ack?.accepted) {
+        if (convo === st) showActionError(ack?.rejectionReason || 'The message could not be rewound.');
+        return;
+      }
+      scheduleListRefresh(400);
+      const sources = Array.isArray(user.images) ? user.images : [];
+      if (sources.length && convo === st) composer.showTransfer('Restoring attachments...');
+      const images = [];
+      for (const part of sources) {
+        if (shell !== sh) return;
+        try {
+          const blob = await api.artifactBlob(part.artifactUri, part.mimeType);
+          images.push(await restoreAttachment(part, blob));
+        } catch { /* Missing artifacts must not discard the rest of the message. */ }
+      }
+      if (shell !== sh) return;
+      const lost = sources.length - images.length;
+      const draft = { text: user.text || '', images,
+        error: lost ? `${lost} rewound attachment${lost === 1 ? ' was' : 's were'} unavailable.` : '' };
+      if (convo !== st) savePendingRestore(id, draft);
+      else {
+        st.restoreError = '';
+        applyRestore(st, draft);
+      }
+    } catch {
+      if (convo === st) showActionError('The message could not be rewound.');
+    } finally {
+      st.rewinding = false;
+      button.disabled = false;
+      if (convo === st) composer.setDisabled(false);
     }
   };
 
@@ -1413,7 +1433,7 @@ function startConversation(sh, id, restore) {
       if (shell === sh && convo === st && !st.disposed) {
         applyRestore(st, draft);
         sh.sessionComposer.focus();
-      } else {
+      } else if (shell === sh) {
         savePendingRestore(id, draft);
       }
     },
@@ -1502,13 +1522,13 @@ function startConversation(sh, id, restore) {
   st.sendMessage = async (text, images, modelSelection) => {
     if (!st.snapshotReady || st.disposed || sh.sessionComposer.disabled) return;
     let message = String(text || '').trim();
-    const imageList = Array.isArray(images) ? images : [];
-    if (!message && !imageList.length) return;
+    const files = draftFiles(images);
+    if (!message && !files.length) return;
     const originalIntent = st.draftIntent ? { ...st.draftIntent } : null;
     const catalogDraft = {
       text: message,
       literalText: st.literalText,
-      images: imageList.map(image => ({ mimeType: image.mimeType, base64Data: image.base64Data })),
+      images: files,
       modelSelection: originalIntent ? originalIntent.modelSelection : modelSelection,
       intent: originalIntent || (st.localPlanEnabled !== null ? {
         mode: null, planEnabled: st.localPlanEnabled, modelSelection, delivery: 'Queue', workflows: null,
@@ -1550,7 +1570,7 @@ function startConversation(sh, id, restore) {
             });
           } catch { /* A workflow toggle is never retried after uncertain delivery. */ }
           if (shell !== sh || convo !== st || st.disposed) {
-            if (shell === sh && (imageList.length || catalogDraft.intent)) {
+            if (shell === sh && (files.length || catalogDraft.intent)) {
               savePendingRestore(id, {
                 ...catalogDraft, text: '', literalText: null,
                 intent: ack?.accepted && catalogDraft.intent
@@ -1574,9 +1594,6 @@ function startConversation(sh, id, restore) {
         }
       }
 
-      const uploads = imageList
-        .map(image => ({ mimeType: image.mimeType || 'image/jpeg', base64Data: image.base64Data || '' }))
-        .filter(image => image.base64Data);
       const command = {
         $type: 'send_text', commandId: uuid(), sessionId: id,
         baseRevision: st.revision, text: message,
@@ -1591,7 +1608,7 @@ function startConversation(sh, id, restore) {
       if (prepared.workflowsChanged) command.workflows = prepared.workflows;
       const selection = intent ? intent.modelSelection : modelSelection;
       if (selection) command.modelSelection = selection;
-      if (uploads.length) command.images = uploads;
+      attachFiles(command, files);
       const recoveryIntent = intent || (command.planEnabled != null || command.workflows != null ? {
         mode: null, planEnabled: command.planEnabled ?? null, modelSelection: selection,
         delivery: 'Queue', workflows: command.workflows ?? null,
@@ -1603,16 +1620,18 @@ function startConversation(sh, id, restore) {
       const literalText = st.literalText;
       st.draftIntent = null;
       sh.sessionComposer.clear();
+      if (command.media) sh.sessionComposer.showTransfer();
       let ack = null;
+      let sendError = null;
       try {
         ack = await api.sendCommand(id, command);
-      } catch { }
+      } catch (error) { sendError = error; }
       const failedDraft = !ack || ack.accepted === false ? {
-        text: message, images: uploads, modelSelection: selection, intent: recoveryIntent, literalText,
-        error: ack?.rejectionReason || 'Delivery could not be confirmed. Your draft was kept; check the conversation before sending again.',
+        text: message, images: files, modelSelection: selection, intent: recoveryIntent, literalText,
+        error: ack?.rejectionReason || deliveryError(sendError) || 'Delivery could not be confirmed. Your draft was kept; check the conversation before sending again.',
       } : null;
       if (shell !== sh || convo !== st || st.disposed) {
-        if (failedDraft) savePendingRestore(id, failedDraft);
+        if (shell === sh && failedDraft) savePendingRestore(id, failedDraft);
         return;
       }
       applyAckRevision(st, ack);

@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using Alcoler.Contracts.Commands;
 using Alcoler.Contracts.Identifiers;
@@ -7,6 +9,7 @@ using Alcoler.Contracts.Permissions;
 using Alcoler.Contracts.Projections;
 using Alcoler.Contracts.Sessions;
 using Alcoler.Remote.Tests.Infrastructure;
+using Microsoft.AspNetCore.Http;
 using Xunit;
 
 namespace Alcoler.Remote.Tests;
@@ -34,6 +37,170 @@ public sealed class CommandEndpointTests
         var ack = await ReadAckAsync(response);
         Assert.True(ack.Accepted);
         Assert.Equal(1, ack.Revision);
+    }
+
+    [Fact]
+    public async Task MultipartUpload_RejectsOversizedRequestsAndStopsWhenRawBudgetIsExceeded()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.ContentType = "multipart/form-data; boundary=files";
+        context.Request.ContentLength = 1024L * 1024 * 1024;
+        var error = Assert.Throws<BadHttpRequestException>(() => CommandUpload.OpenMultipart(context));
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, error.StatusCode);
+
+        await using var source = new MemoryStream([1, 2, 3]);
+        error = await Assert.ThrowsAsync<BadHttpRequestException>(() =>
+            CommandUpload.BufferAsync(context, source, "a.mp3", "audio/mpeg", remaining: 2, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, error.StatusCode);
+        source.Position = 0;
+        var file = await CommandUpload.BufferAsync(context, source, "a.mp3", "audio/mpeg", remaining: 3, CancellationToken.None);
+        Assert.Equal(3, file.Length);
+    }
+
+    [Fact]
+    public async Task MultipartSendText_RejectsDuplicateOrMisorderedCommandFields()
+    {
+        var (session, token) = await _harness.NewSessionAsync();
+        ConversationCommand command = new SendTextCommand(StrongId.NewCommandId(), session, 0, "");
+        foreach (var duplicate in new[] { true, false })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"api/sessions/{session.Value}/commands");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            var form = new MultipartFormDataContent();
+            request.Content = form;
+            if (duplicate)
+                form.Add(new StringContent(GatewayHarness.Serialize(command)), "command");
+            form.Add(new ByteArrayContent([1]), "media", "file.mp4");
+            form.Add(new StringContent(GatewayHarness.Serialize(command)), "command");
+            using var response = await _harness.Client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task MultipartSendText_BindsRawStreamsAndPreservesImagesAndIntent()
+    {
+        await using var runtime = new CommandRecordingRuntime();
+        var harness = new CommandRecordingGatewayHarness(runtime);
+        await harness.InitializeAsync();
+        try
+        {
+            var (_, token) = await harness.PairAsync();
+            var session = new SessionId("sess_media");
+            var command = new SendTextCommand(StrongId.NewCommandId(), session, 7, "", PermissionMode.Edit,
+                new ModelSelection("provider", "model", new ModelCallOptions("high", 4096)), SendTextDelivery.Guide,
+                Images: [new InputImageBlock("image/png", "AQID")], Workflows: ["plan"], PlanEnabled: true);
+            var video = new byte[96 * 1024 + 19];
+            Random.Shared.NextBytes(video);
+            using var response = await PostUploadAsync(harness, session, token, command,
+                ("talk.WAV", "audio/x-wav", [4, 5, 6]),
+                ("film.mov", "application/octet-stream", video),
+                ("voice.webm", "audio/webm; codecs=opus", [7]),
+                ("movie.webm", "video/webm", [8]));
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.True((await ReadAckAsync(response)).Accepted);
+            var send = Assert.IsType<SendTextCommand>(runtime.Command);
+            Assert.Equal(GatewayHarness.Serialize(command), GatewayHarness.Serialize(send with { Media = null }));
+            Assert.NotNull(send.Media);
+            Assert.Equal(["talk.WAV", "film.mov", "voice.webm", "movie.webm"], send.Media.Select(item => item.FileName));
+            Assert.Equal(["audio/wav", "video/quicktime", "audio/webm", "video/webm"], send.Media.Select(item => item.MimeType));
+            Assert.All(send.Media, item =>
+            {
+                Assert.NotNull(item.OpenRead);
+                Assert.Null(item.Base64Data);
+            });
+            Assert.Equal(new byte[] { 4, 5, 6 }, runtime.UploadedBytes[0]);
+            Assert.Equal(video, runtime.UploadedBytes[1]);
+            Assert.Equal(new byte[] { 7 }, runtime.UploadedBytes[2]);
+            Assert.Equal(new byte[] { 8 }, runtime.UploadedBytes[3]);
+        }
+        finally
+        {
+            await harness.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task MultipartSendText_RequiresAuthenticationAndMatchingSessionBeforeSubmission()
+    {
+        var (session, token) = await _harness.NewSessionAsync();
+        var other = await _harness.CreateSessionAsync(token);
+        var send = new SendTextCommand(StrongId.NewCommandId(), session, 0, "");
+        using var unauthorized = await PostUploadAsync(_harness, session, null, send, ("a.mp3", "audio/mpeg", [1]));
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
+        using var mismatch = await PostUploadAsync(_harness, other, token, send, ("a.mp3", "audio/mpeg", [1]));
+        Assert.Equal(HttpStatusCode.BadRequest, mismatch.StatusCode);
+        using var error = await mismatch.ReadJsonAsync();
+        Assert.Equal("session_mismatch", error.RootElement.GetProperty("error").GetString());
+        using var valid = await PostUploadAsync(_harness, session, token, send, ("a.mp3", "audio/mpeg", [1]));
+        Assert.True((await ReadAckAsync(valid)).Accepted);
+    }
+
+    [Theory]
+    [InlineData("unsupported.flac", "audio/flac")]
+    [InlineData("unsafe.mp4", "text/html")]
+    [InlineData("wrong.wav", "video/mp4")]
+    [InlineData("../outside.mov", "video/quicktime")]
+    [InlineData("not-media.png", "image/png")]
+    [InlineData("unknown.bin", "audio/mp3")]
+    public async Task MultipartSendText_RejectsUnsupportedOrUnsafeFiles(string name, string mime)
+    {
+        var (session, token) = await _harness.NewSessionAsync();
+        var command = new SendTextCommand(StrongId.NewCommandId(), session, 0, "");
+        using var response = await PostUploadAsync(_harness, session, token, command, (name, mime, [1]));
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task MultipartSendText_RejectsEmptyFilesInlineSourcesAndNonSendCommands()
+    {
+        var (session, token) = await _harness.NewSessionAsync();
+        var send = new SendTextCommand(StrongId.NewCommandId(), session, 0, "");
+        var inline = send with { Media = [new InputMediaAttachment("a.wav", "audio/wav", "AQID")] };
+        using var missing = await PostUploadAsync(_harness, session, token, send);
+        using var empty = await PostUploadAsync(_harness, session, token, send, ("a.mp3", "audio/mpeg", []));
+        using var mixed = await PostUploadAsync(_harness, session, token, inline, ("b.mp3", "audio/mpeg", [2]));
+        using var json = await _harness.PostCommandAsync(session, inline, token);
+        using var wrongType = await PostUploadAsync(_harness, session, token,
+            new StopCommand(StrongId.NewCommandId(), session, 0), ("a.mp3", "audio/mpeg", [1]));
+        foreach (var response in new[] { missing, empty, mixed, json, wrongType })
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        using var legacy = await _harness.PostCommandAsync(session, send with { Images = [new InputImageBlock("image/png", "AQID")] }, token);
+        Assert.True((await ReadAckAsync(legacy)).Accepted);
+    }
+
+    [Fact]
+    public async Task MultipartSendText_CountsImagesAndFilesAgainstOneLimit()
+    {
+        var (session, token) = await _harness.NewSessionAsync();
+        var send = new SendTextCommand(StrongId.NewCommandId(), session, 0, "",
+            Images: Enumerable.Repeat(new InputImageBlock("image/png", "AQID"), 7).ToArray());
+        using var tooMany = await PostUploadAsync(_harness, session, token, send,
+            ("video.avi", "video/avi", [1]), ("audio.m4a", "audio/x-m4a", [2]));
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, tooMany.StatusCode);
+        using var atLimit = await PostUploadAsync(_harness, session, token, send, ("film.mkv", null, [1]));
+        Assert.True((await ReadAckAsync(atLimit)).Accepted);
+    }
+
+    private static async Task<HttpResponseMessage> PostUploadAsync(
+        GatewayHarness harness, SessionId session, string? token, ConversationCommand command,
+        params (string FileName, string? MimeType, byte[] Bytes)[] uploads)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"api/sessions/{session.Value}/commands");
+        if (token is not null)
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var multipart = new MultipartFormDataContent();
+        request.Content = multipart;
+        multipart.Add(new StringContent(GatewayHarness.Serialize(command), Encoding.UTF8), "command");
+        foreach (var (name, mime, bytes) in uploads)
+        {
+            var content = new ByteArrayContent(bytes);
+            if (mime is not null)
+                content.Headers.ContentType = MediaTypeHeaderValue.Parse(mime);
+            multipart.Add(content, "media", name);
+        }
+        return await harness.Client.SendAsync(request);
     }
 
     [Fact]
@@ -257,10 +424,21 @@ public sealed class CommandEndpointTests
     private sealed class CommandRecordingRuntime : IAgentRuntime
     {
         public ConversationCommand? Command { get; private set; }
+        public List<byte[]> UploadedBytes { get; } = [];
 
         public ValueTask<CommandAck> SubmitAsync(ConversationCommand command, CancellationToken cancellationToken)
         {
             Command = command;
+            if (command is SendTextCommand { Media: { } uploads })
+            {
+                foreach (var upload in uploads)
+                {
+                    using var source = upload.OpenRead!();
+                    using var copy = new MemoryStream();
+                    source.CopyTo(copy);
+                    UploadedBytes.Add(copy.ToArray());
+                }
+            }
             return ValueTask.FromResult(CommandAck.AcceptedAt(command.CommandId, command.BaseRevision + 1));
         }
 

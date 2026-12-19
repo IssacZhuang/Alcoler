@@ -13,10 +13,22 @@ public enum CacheControlKind
 
 public sealed record CacheControl(CacheControlKind Kind = CacheControlKind.Ephemeral);
 
+public sealed record MediaInfo(double DurationSeconds, int Width, int Height, double SourceFps, bool HasAudio)
+{
+    public long ByteLength { get; init; }
+}
+
+public sealed record InputMediaAttachment(string FileName, string MimeType, string? Base64Data = null)
+{
+    [JsonIgnore] public Func<Stream>? OpenRead { get; init; }
+}
+
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
 [JsonDerivedType(typeof(InputTextBlock), "text")]
 [JsonDerivedType(typeof(InputReasoningBlock), "reasoning")]
 [JsonDerivedType(typeof(InputImageBlock), "image")]
+[JsonDerivedType(typeof(InputAudioBlock), "audio")]
+[JsonDerivedType(typeof(InputVideoReferenceBlock), "video_reference")]
 [JsonDerivedType(typeof(InputToolCallBlock), "tool_call")]
 [JsonDerivedType(typeof(InputToolResultBlock), "tool_result")]
 public abstract record ModelContentBlock;
@@ -32,13 +44,45 @@ public sealed record InputReasoningBlock(
 
 public sealed record InputImageBlock(string MimeType, string Base64Data) : ModelContentBlock;
 
+public sealed record InputAudioBlock(string MimeType, string Base64Data, MediaInfo? MediaInfo = null) : ModelContentBlock
+{
+    [JsonIgnore] public Func<CancellationToken, ValueTask<Stream?>>? OpenRead { get; init; }
+    [JsonIgnore] public string? ArtifactUri { get; init; }
+}
+
+public sealed record InputVideoReferenceBlock(string VideoId, string? FileName, MediaInfo? MediaInfo = null) : ModelContentBlock
+{
+    [JsonIgnore] public Func<CancellationToken, ValueTask<Stream?>>? OpenRead { get; init; }
+    [JsonIgnore] public string? ArtifactUri { get; init; }
+
+    public static string IdFor(string uri)
+    {
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(uri));
+        return "clip_" + Convert.ToHexStringLower(hash.AsSpan(0, 16));
+    }
+}
+
+public sealed record VideoReadOutput(MediaInfo? MediaInfo)
+{
+    public const string MimeType = "application/vnd.alcoler.video-read+json";
+    public const string MetadataTool = "VideoMetadata";
+    public const string ReadTool = "VideoRead";
+    public const string Unavailable = "[Video segment not available in this request. Read the segment again if needed.]";
+    public const int MaxBytes = 16 * 1024 * 1024;
+
+    [JsonIgnore] public Func<CancellationToken, ValueTask<Stream?>>? OpenRead { get; init; }
+    [JsonIgnore] public string? ArtifactUri { get; init; }
+}
+
 public sealed record InputToolCallBlock(ToolCallId Id, string Name, JsonElement Input) : ModelContentBlock;
 
 public sealed record InputToolResultBlock(
     ToolCallId Id,
     string Content,
     bool IsError = false,
-    IReadOnlyList<InputImageBlock>? Images = null) : ModelContentBlock;
+    IReadOnlyList<InputImageBlock>? Images = null,
+    IReadOnlyList<InputAudioBlock>? Audio = null,
+    VideoReadOutput? VideoOutput = null) : ModelContentBlock;
 
 public sealed record ModelInputMessage(
     MessageRole Role,

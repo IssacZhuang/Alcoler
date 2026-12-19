@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { SlashAutocomplete } from '../../../src/Alcoler.Remote/wwwroot/slash.js';
+import { restoreAttachment } from '../../../src/Alcoler.Remote/wwwroot/composer.js';
 import { prepareSubmission } from '../../../src/Alcoler.Remote/wwwroot/submission.js';
 
 const source = readFileSync(new URL('../../../src/Alcoler.Remote/wwwroot/app.js', import.meta.url), 'utf8');
@@ -18,7 +19,7 @@ const loadController = new Function('dependencies', `
     setTimeout, clearTimeout, setInterval, clearInterval,
     requestAnimationFrame, cancelAnimationFrame, ResizeObserver,
     icon, uuid, workspaceTail, isBusy, normKey, phaseLabel, activityLabel, renderPending,
-    rowForElement, blobToBase64 } = dependencies;
+    rowForElement, restoreAttachment } = dependencies;
   ${source.slice(controllerStart, startupStart)}
   shell = createShell();
   ${source.slice(keyboardStart, lifecycleEnd)}
@@ -61,7 +62,8 @@ class FakeComposer {
   setModelSelection(selection) { this.modelSelection = structuredClone(selection ?? null); this.update(); }
   setModels() {}
   setReady(ready) { this.ready = ready; this.update(); }
-  setDisabled(disabled) { this.disabled = disabled; this.update(); }
+  setDisabled(disabled) { this.disabled = disabled; if (!disabled) this.transfer = ''; this.update(); }
+  showTransfer(message = 'Uploading attachments...') { this.transfer = message; }
   setMode(mode) { this.mode = mode; }
   setPlan(enabled) { this.planEnabled = enabled; }
   setWorkflows(active) { this.workflows = [...(active || [])]; }
@@ -244,7 +246,9 @@ function createFixture({ storedMode, compactCapable = true, historyCapable = tru
     icon: () => '', uuid: () => `command-${++serial}`, workspaceTail: root => root,
     isBusy: phase => phase === 'running', normKey: value => value,
     phaseLabel: value => value, activityLabel: () => '', renderPending: noop,
-    rowForElement: () => actionRow, blobToBase64: async () => 'cmVzdG9yZWQ=',
+    rowForElement: () => actionRow,
+    restoreAttachment: (part, blob) => part.mimeType.startsWith('image/')
+      ? { mimeType: part.mimeType, base64Data: 'cmVzdG9yZWQ=' } : restoreAttachment(part, blob),
   });
   const fixture = {
     controller, calls, handlers, location, node, document, window: node('window'),
@@ -1350,6 +1354,78 @@ test('rewind sends the current revision, restores text and images only after acc
   await rejectedState.rewindToMessage({ disabled: false }, user);
   assert.match(rejectedState.restoreError, /Wait for the current turn/);
   assert.equal(rejected.composer.getText(), '');
+});
+
+test('first-send failure and subsequent rejection preserve raw media, images, plan and selection on retry', async () => {
+  const f = createFixture();
+  const media = { fileName: 'talk.webm', mimeType: 'audio/webm', blob: new Blob(['recording']), previewUrl: 'blob:first' };
+  f.draft.setImages([image, media]);
+  f.draft.setModelSelection(explicitModel);
+  f.handlers.sendCommand = async () => { throw new Error('Offline'); };
+  await f.sendDraft();
+  const initial = f.calls.commands[0];
+  assert.equal(initial.text, '');
+  assert.deepEqual(initial.images, [image]);
+  assert.equal(initial.media[0].previewUrl, undefined);
+  assert.equal(await initial.media[0].blob.text(), 'recording');
+  f.open('created');
+  assert.equal(f.composer.getImages()[1].fileName, 'talk.webm');
+  f.handlers.sendCommand = async () => ({ accepted: false, revision: 11, rejectionReason: 'Rejected' });
+  await f.sendSession();
+  assert.equal(f.convo.restoreError, 'Rejected');
+  assert.equal(f.composer.disabled, false);
+  assert.equal(f.composer.getImages()[1].previewUrl, undefined);
+  assert.equal(await f.composer.getImages()[1].blob.text(), 'recording');
+  f.handlers.sendCommand = async () => accepted(12);
+  await f.sendSession();
+  assert.equal(f.composer.hasContent(), false);
+  const last = f.calls.commands.at(-1);
+  assert.deepEqual(last.modelSelection, explicitModel);
+  assert.equal(last.planEnabled, false);
+  assert.equal(last.baseRevision, 11);
+  assert.equal(last.media[0].mimeType, 'audio/webm');
+  assert.equal(await last.media[0].blob.text(), 'recording');
+});
+
+test('a failed video-only upload is restored only to its originating session after navigation', async () => {
+  const f = createFixture();
+  f.open();
+  f.composer.setImages([{ mimeType: 'video/mp4', fileName: 'film.mp4', blob: new Blob(['video']) }]);
+  const dispatched = deferred(), response = deferred();
+  f.handlers.sendCommand = () => { dispatched.resolve(); return response.promise; };
+  const sending = f.sendSession();
+  await dispatched.promise;
+  assert.match(f.composer.transfer, /Uploading/);
+  assert.equal(f.calls.commands[0].images, undefined);
+  f.open('other');
+  response.reject(Object.assign(new Error('Too large'), { status: 413 }));
+  await sending;
+  assert.equal(f.composer.hasContent(), false);
+  f.open();
+  assert.match(f.convo.restoreError, /limit exceeded/);
+  assert.equal(await f.composer.getImages()[0].blob.text(), 'video');
+});
+
+test('rewind restores original audio and video bytes and reports only missing artifacts', async () => {
+  const f = createFixture();
+  const st = f.open();
+  f.handlers.artifactBlob = async (uri, mime) => {
+    assert.equal(f.composer.disabled, true);
+    if (uri === 'missing') throw new Error('Unavailable');
+    return new Blob([uri], { type: mime });
+  };
+  await st.rewindToMessage({}, { rowId: 'msg_media', canRewind: true, images: [
+    { mimeType: 'audio/mpeg', fileName: 'talk.mp3', artifactUri: 'talk' },
+    { mimeType: 'image/png', fileName: 'shot.png', artifactUri: 'missing' },
+    { mimeType: 'video/quicktime', fileName: 'clip.mov', artifactUri: 'movie' },
+  ] });
+  assert.match(st.restoreError, /1 rewound attachment/);
+  assert.equal(f.composer.disabled, false);
+  await f.sendSession();
+  const sent = f.calls.commands.at(-1);
+  assert.deepEqual(sent.media.map(file => file.fileName), ['talk.mp3', 'clip.mov']);
+  assert.deepEqual(await Promise.all(sent.media.map(file => file.blob.text())), ['talk', 'movie']);
+  assert.equal(sent.images, undefined);
 });
 
 test('delegated transcript actions resolve summary rows before dispatching', async () => {

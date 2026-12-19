@@ -2,6 +2,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:converters="using:Alcoler.Converters"
              xmlns:events="using:Alcoler.Contracts.Events"
+             xmlns:parts="using:Alcoler.Contracts.Conversation"
              xmlns:vm="using:Alcoler.ViewModel"
              xmlns:local="using:Alcoler"
              xmlns:controls="using:Alcoler.Controls"
@@ -78,8 +79,24 @@
               <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="events:QueuedInput">
                   <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="2">
-                    <TextBlock Text="{Binding Text}" FontSize="{DynamicResource AlcolerFontBase}" FontFamily="{DynamicResource AlcolerFontPrimary}" TextWrapping="Wrap"
-                               VerticalAlignment="Center" Foreground="{DynamicResource AlcolerTextPrimary}" />
+                    <StackPanel Spacing="2" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding Text}" IsVisible="{Binding !!Text}" FontSize="{DynamicResource AlcolerFontBase}" FontFamily="{DynamicResource AlcolerFontPrimary}"
+                                 TextWrapping="Wrap" Foreground="{DynamicResource AlcolerTextPrimary}" />
+                      <ItemsControl ItemsSource="{Binding Images}">
+                        <ItemsControl.ItemsPanel>
+                          <ItemsPanelTemplate><WrapPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="parts:FilePart">
+                            <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,0,8,0">
+                              <TextBlock Text="{Binding FileName}" IsVisible="{Binding !!FileName}" MaxWidth="200" TextTrimming="CharacterEllipsis"
+                                         FontSize="{DynamicResource AlcolerFontSmall}" Foreground="{DynamicResource AlcolerTextSecondary}" />
+                              <TextBlock Text="{Binding MimeType}" FontSize="{DynamicResource AlcolerFontSmall}" Foreground="{DynamicResource AlcolerTextTertiary}" />
+                            </StackPanel>
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                    </StackPanel>
                     <Button Grid.Column="1" Classes="icon tiny" VerticalAlignment="Center" Click="OnSendQueuedNowClick"
                             ToolTip.Tip="{loc:Loc composer_send_queued_now_tooltip}" AutomationProperties.Name="{loc:Loc composer_send_queued_now_a11y}">
                       <controls:Icon Classes="icon small" Data="{StaticResource AlcolerIconArrowUp}" />
@@ -123,7 +140,7 @@
               BorderThickness="0"
               CornerRadius="16" Padding="12">
         <StackPanel Spacing="12">
-          <ItemsControl ItemsSource="{Binding Composer.Attachments}" IsVisible="{Binding Composer.HasAttachments}">
+          <ItemsControl ItemsSource="{Binding Composer.Attachments}" IsVisible="{Binding !!Composer.Attachments.Count}">
             <ItemsControl.ItemsPanel>
               <ItemsPanelTemplate><WrapPanel Orientation="Horizontal" /></ItemsPanelTemplate>
             </ItemsControl.ItemsPanel>
@@ -143,6 +160,34 @@
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
+          <ItemsControl ItemsSource="{Binding Composer.MediaAttachments}" IsVisible="{Binding !!Composer.MediaAttachments.Count}"
+                        IsEnabled="{Binding !Composer.IsSending}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate><WrapPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:ComposerMediaAttachment">
+                <Border Background="{DynamicResource AlcolerSurface}" CornerRadius="8" Padding="4" Margin="0,0,6,6">
+                  <Grid ColumnDefinitions="Auto,Auto" ColumnSpacing="4">
+                    <Button Classes="ghost" Padding="6,4" Click="OnPreviewMediaClick" Cursor="Hand"
+                            ToolTip.Tip="{Binding OpenLabel}" AutomationProperties.Name="{Binding OpenLabel}">
+                      <StackPanel Orientation="Horizontal" Spacing="8">
+                        <controls:Icon Classes="icon" Data="M8 5v14l12-7Z" />
+                        <StackPanel MaxWidth="154" Spacing="2">
+                          <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" FontSize="{DynamicResource AlcolerFontBase}" />
+                          <TextBlock Text="{Binding Description}" FontSize="{DynamicResource AlcolerFontSmall}" Foreground="{DynamicResource AlcolerTextSecondary}" />
+                        </StackPanel>
+                      </StackPanel>
+                    </Button>
+                    <Button Grid.Column="1" Classes="icon toolbarAction" Click="OnRemoveMediaClick" ToolTip.Tip="{loc:Loc composer_remove_media}"
+                            AutomationProperties.Name="{loc:Loc composer_remove_media}">
+                      <controls:Icon Classes="icon small" Data="M6 6l12 12 M18 6 6 18" />
+                    </Button>
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
           <TextBox x:Name="InputBox" Classes="bare"
                    Text="{Binding Composer.Draft, Mode=TwoWay}"
                    Watermark="{loc:Loc composer_watermark}"
@@ -150,10 +195,18 @@
                    MinHeight="40" MaxHeight="160" VerticalContentAlignment="Top"
                    FontSize="{DynamicResource AlcolerFontBase}" LineHeight="20" FontFamily="{DynamicResource AlcolerFontPrimary}" />
 
+          <TextBlock Text="{loc:Loc composer_attaching}" IsVisible="{Binding Composer.IsAttaching}"
+                     Foreground="{DynamicResource AlcolerTextSecondary}" FontSize="{DynamicResource AlcolerFontSmall}" />
+          <TextBlock Text="{Binding Composer.MediaWarning}" IsVisible="{Binding !!Composer.MediaWarning}"
+                     Foreground="{DynamicResource AlcolerWarning}" FontSize="{DynamicResource AlcolerFontSmall}" TextWrapping="Wrap" />
           <TextBlock Text="{Binding Composer.InputError}" IsVisible="{Binding !!Composer.InputError}"
                      Foreground="{DynamicResource AlcolerWarning}" FontSize="{DynamicResource AlcolerFontSmall}" TextWrapping="Wrap" />
           <Grid x:Name="ComposerToolbar" ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="6" Height="28">
             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
+              <Button x:Name="AttachButton" Classes="icon toolbarAction" Click="OnAttachClick" IsEnabled="{Binding !Composer.IsAttaching}"
+                      ToolTip.Tip="{loc:Loc composer_attach_tooltip}" AutomationProperties.Name="{loc:Loc composer_attach}">
+                <controls:Icon Classes="icon" Data="M21 11 12 20a6 6 0 0 1-8.5-8.5L13 2a4 4 0 0 1 5.7 5.7l-9.5 9.5a2 2 0 0 1-2.8-2.8l8.5-8.5" />
+              </Button>
               <Button x:Name="ModeSelector" Classes="modePicker" Classes.fullAccess="{Binding Composer.IsFullAccess}"
                       ToolTip.Tip="{loc:Loc composer_permissions_tooltip}" VerticalAlignment="Center" AutomationProperties.Name="{loc:Loc composer_permissions}">
                 <StackPanel Orientation="Horizontal" Spacing="4">

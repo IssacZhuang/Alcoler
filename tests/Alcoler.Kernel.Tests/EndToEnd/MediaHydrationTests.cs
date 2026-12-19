@@ -165,7 +165,7 @@ public class MediaHydrationTests
         var method = typeof(SessionRuntime).GetMethod("LoadSessionMediaAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         var task = (Task<Dictionary<string, Alcoler.Kernel.Context.MediaPayload>?>)method.Invoke(
-            session, [history, CancellationToken.None])!;
+            session, [history, null, true, CancellationToken.None])!;
         var media = task.GetAwaiter().GetResult()!;
         Assert.Equal(TinyPngBase64, Assert.Single(media).Value.Base64Data);
         return new WeakReference(Assert.Single(media).Value.Base64Data);

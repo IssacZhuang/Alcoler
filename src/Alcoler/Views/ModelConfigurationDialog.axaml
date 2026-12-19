@@ -231,6 +231,7 @@
                   </StackPanel>
                 </ToggleButton>
                 <ToggleButton x:Name="ImageToggle" Classes="chip" Content="{loc:Loc models_image}" IsChecked="{Binding Draft.EffectiveSupportsImage, Mode=TwoWay}" AutomationProperties.Name="{loc:Loc settings_model_image_input}" />
+                <ToggleButton x:Name="AudioToggle" Classes="chip" Content="{loc:Loc models_audio}" IsChecked="{Binding Draft.EffectiveSupportsAudio, Mode=TwoWay}" AutomationProperties.Name="{loc:Loc settings_model_audio_input}" />
                 <ToggleButton x:Name="VideoToggle" Classes="chip" Content="{loc:Loc models_video}" IsChecked="{Binding Draft.EffectiveSupportsVideo, Mode=TwoWay}" AutomationProperties.Name="{loc:Loc settings_model_video_input}" />
                 <ToggleButton x:Name="PdfToggle" Classes="chip" Content="{loc:Loc models_pdf}" IsChecked="{Binding Draft.EffectiveSupportsPdf, Mode=TwoWay}" AutomationProperties.Name="{loc:Loc settings_model_pdf_input}" />
               </WrapPanel>

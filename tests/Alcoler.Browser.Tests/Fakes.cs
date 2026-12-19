@@ -1,5 +1,6 @@
 using Alcoler.Contracts.Browser;
 using Alcoler.Contracts.Identifiers;
+using Alcoler.Contracts.Models;
 using Alcoler.Contracts.Tools;
 using Alcoler.Contracts.Workspace;
 
@@ -39,7 +40,23 @@ internal sealed class FakeToolWorkspace : IToolWorkspace
 
     public CancellationToken LastSaveCancellationToken { get; private set; }
 
+    public int ImportCount { get; private set; }
+    public MediaInfo? ImportInfo { get; set; }
+    public Exception? ImportError { get; set; }
+
     public string ResolvePath(string path) => Path.Combine(Root, path);
+
+    public async ValueTask<ArtifactReference> ImportMediaAsync(SessionId sessionId, string fileName,
+        string mimeType, Stream source, CancellationToken cancellationToken)
+    {
+        ImportCount++;
+        if (ImportError is not null) throw ImportError;
+        MediaFormats.ValidateDeclaration(fileName, mimeType);
+        var bytes = new byte[source.Length];
+        await source.ReadExactlyAsync(bytes, cancellationToken);
+        var artifact = await SaveArtifactAsync(sessionId, fileName, mimeType, bytes, cancellationToken);
+        return artifact with { MediaInfo = ImportInfo };
+    }
 
     public ValueTask<ArtifactReference> SaveArtifactAsync(
         SessionId sessionId, string fileName, string mimeType,

@@ -21,6 +21,10 @@ namespace Alcoler.ViewModel;
 public sealed record ModelChoice(string ProviderId, string ModelId, string Display, ModelProperties? Properties = null)
 {
     public ModelSelection Selection => new(ProviderId, ModelId);
+    public string? ProviderKind { get; init; }
+    public bool SupportsAudio => (ProviderKind ?? ProviderId) == "openai-responses" && Properties?.SupportsAudio == true;
+    public bool SupportsVideo => (ProviderKind ?? ProviderId) == "openai-responses"
+        && Properties is { SupportsVideo: true, SupportsToolCall: true };
 
     internal ModelSelection NormalizeSelection(ModelSelection selection)
     {
@@ -430,6 +434,7 @@ public sealed partial class WorkbenchViewModel : ObservableObject, IDisposable, 
         _selectionObservers.Clear();
         _hub.Dispose();
         _readingStates.Clear();
+        ClearMediaPreview();
         Terminal?.Dispose();
         TaskOverlay.PropertyChanged -= OnTaskOverlayPropertyChanged;
         Documents.PropertyChanged -= OnDocumentsPropertyChanged;
@@ -679,7 +684,7 @@ public sealed partial class WorkbenchViewModel : ObservableObject, IDisposable, 
                 draft.Banner = null;
                 draft.UnsentText = null;
             },
-            BuildCommandAsync = async (state, text, images) =>
+            BuildCommandAsync = async (state, text, images, media) =>
             {
                 var options = new SessionOptions(draft.WorkspaceRoot, PermissionMode: state.Mode,
                     ModelSelection: state.Selection,
@@ -724,7 +729,7 @@ public sealed partial class WorkbenchViewModel : ObservableObject, IDisposable, 
                 await store.Initialized;
                 return new SendTextCommand(
                     StrongId.NewCommandId(), handle.Id, store.Revision, text, state.Mode, state.Selection,
-                    Images: images, PlanEnabled: state.PlanEnabled);
+                    Images: images, PlanEnabled: state.PlanEnabled, Media: media);
             },
             SubmitCommandAsync = async send =>
             {
@@ -970,7 +975,8 @@ public sealed partial class WorkbenchViewModel : ObservableObject, IDisposable, 
             if (archived.Any(summary => summary.Id == active.SessionId))
             {
                 ShowNewTask();
-                _sessionDrafts.Remove(active.SessionId);
+                if (_sessionDrafts.Remove(active.SessionId, out var discarded))
+                    discarded.Composer.ClearAttachments();
             }
         }
 
@@ -1114,7 +1120,7 @@ public sealed partial class WorkbenchViewModel : ObservableObject, IDisposable, 
             {
                 var display = model.DisplayName ?? $"{provider.EffectiveId}:{model.ModelId}";
                 choices.Add(new ModelChoice(provider.EffectiveId, model.ModelId, display,
-                    WorkbenchModelCatalog.Resolve(provider, model)));
+                    WorkbenchModelCatalog.Resolve(provider, model)) { ProviderKind = provider.Kind });
             }
         }
         return choices;

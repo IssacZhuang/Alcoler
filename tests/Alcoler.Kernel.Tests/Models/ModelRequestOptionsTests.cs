@@ -487,8 +487,18 @@ public class ModelRequestOptionsTests
         Assert.Equal("#/properties/value", schema.GetProperty("properties").GetProperty("alias").GetProperty("$ref").GetString());
     }
 
+    [Theory]
+    [InlineData("""{"type":"object","properties":{"path":{"type":"string"}}}""")]
+    [InlineData("""{"properties":{"x":{},"y":{}},"required":["x"]}""")]
+    [InlineData("""{"properties":{"items":{"type":"array","items":{"properties":{"extra":{}},"required":[]}}},"required":["items"]}""")]
+    [InlineData("""{"$defs":{"entry":{"properties":{"x":{},"y":{}},"required":["x","z"]}}}""")]
+    public void StrictSchemaCompatibility_RejectsOptionalPropertiesAtAnyDepth(string schema)
+    {
+        Assert.False(ModelRequestOptions.SupportsStrictSchema(JsonElement.Parse(schema)));
+    }
+
     [Fact]
-    public void StrictSchemaCompatibility_RejectsUnsupportedKeywordsOnly()
+    public void StrictSchemaCompatibility_ChecksKeywordsWithoutConfusingPropertyNames()
     {
         using var supported = JsonDocument.Parse("""
         {
@@ -497,7 +507,7 @@ public class ModelRequestOptionsTests
             "text": { "type": "string", "minLength": 1, "pattern": "^x" },
             "values": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 4 }
           },
-          "required": ["text"],
+          "required": ["values", "text"],
           "additionalProperties": false
         }
         """);

@@ -61,9 +61,13 @@ internal sealed record McpToolAnnotations(
 
 internal sealed record McpToolCallResult(IReadOnlyList<McpContentPart>? Content, bool? IsError);
 
-internal sealed record McpContentPart(string? Type, string? Text);
+internal sealed record McpContentPart(
+    string? Type, string? Text, JsonElement MimeType = default, JsonElement Data = default);
 
-internal readonly record struct McpToolCallOutcome(IReadOnlyList<string> TextParts, bool IsError);
+internal readonly record struct McpToolCallOutcome(IReadOnlyList<McpContentPart> Parts, bool IsError)
+{
+    public IReadOnlyList<string> TextParts => Parts.Where(part => part.Type == "text").Select(part => part.Text!).ToArray();
+}
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

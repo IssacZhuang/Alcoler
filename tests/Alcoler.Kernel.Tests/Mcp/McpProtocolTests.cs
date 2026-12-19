@@ -69,6 +69,22 @@ public class McpProtocolTests
     }
 
     [Fact]
+    public async Task StdioReader_BoundsMessagesAcrossReadsAndPreservesFollowingLines()
+    {
+        var first = new string('x', 8191);
+        var reader = new McpLineReader(new StringReader($"{first}\r\nsecond\nlast"), maxChars: first.Length);
+
+        Assert.Equal(first, await reader.ReadLineAsync(CancellationToken.None));
+        Assert.Equal("second", await reader.ReadLineAsync(CancellationToken.None));
+        Assert.Equal("last", await reader.ReadLineAsync(CancellationToken.None));
+        Assert.Null(await reader.ReadLineAsync(CancellationToken.None));
+
+        var oversized = new McpLineReader(new StringReader(first + "x"), maxChars: first.Length);
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => oversized.ReadLineAsync(CancellationToken.None));
+        Assert.DoesNotContain(first, error.Message);
+    }
+
+    [Fact]
     public async Task ListToolsAsync_FollowsNextCursorPagination()
     {
         var (connection, server) = McpTestHarness.Connect();
@@ -128,7 +144,7 @@ public class McpProtocolTests
     {
         var (connection, server) = McpTestHarness.Connect();
         server.CallResponder = _ => new ScriptedCallResponse(
-            """{"content":[{"type":"image","data":"AAAA"},{"type":"text","text":"boom"}],"isError":true}""");
+            """{"content":[{"type":"image","data":"AAAA"},{"type":"audio","text":"ignored","data":""},{"type":"text","text":"boom"}],"isError":true}""");
         await using (connection)
         {
             await connection.InitializeAsync(CancellationToken.None);

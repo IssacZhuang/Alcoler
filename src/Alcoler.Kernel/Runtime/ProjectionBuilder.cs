@@ -410,7 +410,8 @@ public sealed class ProjectionBuilder
                     textCount++;
                     break;
                 case FilePart file
-                    when file.MimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase):
+                    when file.MimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+                        || Alcoler.Contracts.Models.MediaFormats.CanonicalMimeType(file.MimeType) is not null:
                     if (images is null)
                     {
                         images = new FilePart[1];

@@ -6,6 +6,11 @@ public interface IChatModel
 
     bool InlineToolResultImages => false;
 
+    bool SupportsAudioInput => false;
+    bool SupportsAudioFiles => false;
+    bool SupportsClientVideo => false;
+    bool SupportsAudioToolResult => false;
+
     IChatModel CreateRequestScope() => this;
 
     bool SupportsNonStreamingGeneration => false;

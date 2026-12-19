@@ -29,6 +29,7 @@ public sealed partial class RemoteAccessViewModel : ObservableObject, IAsyncDisp
     private readonly Func<IAgentRuntime> _runtimeFactory;
     private readonly string _dataDirectory;
     private readonly Func<string, CancellationToken, ValueTask<ReadOnlyMemory<byte>?>> _artifactLoader;
+    private readonly Func<string, CancellationToken, ValueTask<Stream?>>? _artifactStreamLoader;
     private readonly Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask<ArtifactThumbnail?>>? _artifactThumbnailGenerator;
     private readonly string? _productVersion;
     private readonly Func<RemoteModelCatalog>? _modelCatalog;
@@ -47,11 +48,13 @@ public sealed partial class RemoteAccessViewModel : ObservableObject, IAsyncDisp
         string? productVersion,
         Func<RemoteModelCatalog>? modelCatalog = null,
         Func<SessionId?, string?, CancellationToken, ValueTask<RemoteSlashCatalog?>>? slashCatalog = null,
-        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask<ArtifactThumbnail?>>? artifactThumbnailGenerator = null)
+        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask<ArtifactThumbnail?>>? artifactThumbnailGenerator = null,
+        Func<string, CancellationToken, ValueTask<Stream?>>? artifactStreamLoader = null)
     {
         _runtimeFactory = runtimeFactory;
         _dataDirectory = dataDirectory;
         _artifactLoader = artifactLoader;
+        _artifactStreamLoader = artifactStreamLoader;
         _artifactThumbnailGenerator = artifactThumbnailGenerator;
         _productVersion = productVersion;
         _modelCatalog = modelCatalog;
@@ -382,6 +385,7 @@ public sealed partial class RemoteAccessViewModel : ObservableObject, IAsyncDisp
         ConnectionCode = connectionCode,
         DataDirectory = _dataDirectory,
         ArtifactLoader = _artifactLoader,
+        ArtifactStreamLoader = _artifactStreamLoader,
         ArtifactThumbnailGenerator = _artifactThumbnailGenerator,
         ProductVersion = _productVersion,
         ModelCatalog = _modelCatalog,

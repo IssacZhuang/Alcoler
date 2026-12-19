@@ -352,6 +352,35 @@ test('unknown actions and stale targets cannot submit commands', async () => {
   assert.match(errors[0], /already consumed or removed/);
 });
 
+test('editing media-only queue entries restores named blobs without using image codecs or base64', async t => {
+  const audio = { artifactUri: 'alcoler-artifact://s/audio', mimeType: 'audio/webm', fileName: 'talk.webm' };
+  const video = { artifactUri: 'alcoler-artifact://s/video', mimeType: 'video/mp4', fileName: 'show.mp4' };
+  const { view, container, commands, restores, errors } = setup({ loadImages: loadQueuedImages });
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    requests.push({ path, options });
+    const format = new URL(path, 'https://example.org').searchParams.get('mime');
+    return new Response(new Blob(['original bytes'], { type: format }));
+  });
+  view.update([queued({ text: '', images: [audio] })], true);
+  assert.equal(container.children[0].children[0].textContent, 'talk.webm');
+  view.update([queued({ text: '', images: [audio, video] })], true);
+  assert.equal(container.children[0].children[0].textContent, '2 attachments');
+  await view.act('edit', 'queued-1');
+  assert.deepEqual(errors, []);
+  assert.deepEqual(commands, [['remove_queued_input', 'queued-1']]);
+  assert.equal(requests.length, 2);
+  const [first, second] = restores[0].images;
+  assert.equal(first.fileName, audio.fileName);
+  assert.equal(first.mimeType, audio.mimeType);
+  assert.equal(second.fileName, video.fileName);
+  assert.equal(second.mimeType, video.mimeType);
+  for (const item of [first, second]) {
+    assert.equal(item.base64Data, undefined);
+    assert.equal(await item.blob.text(), 'original bytes');
+  }
+});
+
 test('queued image loading uses authenticated artifacts and retains original bytes and MIME types', async () => {
   const previous = { fetch: globalThis.fetch, localStorage: globalThis.localStorage, FileReader: globalThis.FileReader };
   const requests = [];

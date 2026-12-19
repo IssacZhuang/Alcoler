@@ -89,6 +89,7 @@ public sealed class SessionRuntime : IAsyncDisposable
     private readonly SessionRuntimeDeps _deps;
     private readonly SessionEventStore _events;
     private readonly MessageHistory _history = new();
+    private readonly HashSet<string> _rejectedMedia = new(StringComparer.Ordinal);
     private readonly TurnMachine _turnMachine = new();
     private readonly SessionInteractionBroker _broker;
     private readonly PermissionService _permissions;
@@ -618,14 +619,39 @@ public sealed class SessionRuntime : IAsyncDisposable
     {
         sendText = sendText with { Text = sendText.Text ?? string.Empty };
         var images = sendText.Images?.ToArray();
-        var rejection = Steering.ValidateInput(sendText.Text, images is { Length: > 0 }) ?? ValidateImages(images);
+        var media = sendText.Media?.ToArray();
+        var count = (images?.Length ?? 0) + (media?.Length ?? 0);
+        var rejection = Steering.ValidateInput(sendText.Text, count > 0) ?? ValidateImages(images);
+        if (rejection is null && count > MediaFormats.MaxCount)
+            rejection = "too_many_attachments";
         if (rejection is not null)
-        {
             return CommandAck.Rejected(sendText.CommandId, Revision, rejection);
-        }
 
-        var files = await StoreInputImagesAsync(images, ct).ConfigureAwait(false);
-        var input = new PendingTurnInput(sendText with { Images = null }, null, files);
+        var files = new List<FilePart>(count);
+        try
+        {
+            if (media is { Length: > 0 })
+            {
+                var selection = sendText.ModelSelection ?? _record.ModelSelection ?? _deps.Options.DefaultModel;
+                if (selection is null)
+                    return CommandAck.Rejected(sendText.CommandId, Revision, "no_model_configured");
+                var model = await _deps.ResolveModel(selection).ConfigureAwait(false);
+                await ImportAttachmentsAsync(media, model, files, ct).ConfigureAwait(false);
+            }
+            if (images is { Length: > 0 })
+                await StoreInputImagesAsync(images, files, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            foreach (var file in files)
+                await _deps.Artifacts.DeleteAsync(file.ArtifactUri, CancellationToken.None).ConfigureAwait(false);
+            if (ex is InvalidDataException)
+                return CommandAck.Rejected(sendText.CommandId, Revision, ex.Message);
+            if (ex is IOException or UnauthorizedAccessException)
+                return CommandAck.Rejected(sendText.CommandId, Revision, "attachment_read_failed");
+            throw;
+        }
+        var input = new PendingTurnInput(sendText with { Images = null, Media = null }, null, count == 0 ? null : files);
         if (_turnMachine.IsBusy || _promotedCommandId is not null)
         {
             await EnqueueInputAsync(input).ConfigureAwait(false);
@@ -725,12 +751,43 @@ public sealed class SessionRuntime : IAsyncDisposable
         return null;
     }
 
-    private async Task<IReadOnlyList<FilePart>?> StoreInputImagesAsync(
-        IReadOnlyList<InputImageBlock>? images, CancellationToken ct)
+    private async Task ImportAttachmentsAsync(
+        InputMediaAttachment[] media, IChatModel model, List<FilePart> files, CancellationToken ct)
     {
-        if (images is not { Count: > 0 })
-            return null;
-        var files = new List<FilePart>(images.Count);
+        long total = 0;
+        var budget = new MediaBudget();
+        foreach (var item in media)
+        {
+            if (item is null || (item.OpenRead is null) == (item.Base64Data is null))
+                throw new InvalidDataException("invalid_media_attachment");
+            var mime = MediaFormats.ValidateDeclaration(item.FileName, item.MimeType);
+            if (mime.StartsWith("audio/", StringComparison.Ordinal) ? !model.SupportsAudioInput
+                : !model.SupportsClientVideo && !(mime == "video/webm" && model.SupportsAudioInput))
+                throw new InvalidDataException("The selected model does not support this audio or video input.");
+            if (item.Base64Data is { } data && (data.Length > (MediaFormats.MaxBytes(mime) + 2) / 3 * 4
+                || !Base64.IsValid(data, out var length) || length == 0 || length > MediaFormats.MaxBytes(mime)))
+                throw new InvalidDataException("invalid_media_base64");
+        }
+        foreach (var item in media)
+        {
+            await using var source = item.OpenRead?.Invoke() ?? new MemoryStream(Convert.FromBase64String(item.Base64Data!), writable: false);
+            var artifact = await _deps.Artifacts.ImportMediaAsync(_record.Id, item.FileName, item.MimeType, source, ct).ConfigureAwait(false);
+            files.Add(new FilePart(StrongId.NewPartId(), artifact.Uri, artifact.MimeType, artifact.FileName, MediaInfo: artifact.MediaInfo));
+            if (artifact.MimeType.StartsWith("audio/", StringComparison.Ordinal) ? !model.SupportsAudioInput : !model.SupportsClientVideo)
+                throw new InvalidDataException("The selected model does not support this audio or video input.");
+            total += artifact.MediaInfo?.ByteLength ?? 0;
+            if (total > MediaFormats.MaxVideoBytes)
+                throw new InvalidDataException("Combined media exceeds the 512 MiB limit.");
+            if (!model.SupportsAudioFiles && RequiresAudioFile(artifact.MimeType, artifact.MediaInfo))
+                throw new InvalidDataException("This endpoint accepts up to 50 MiB per encoded audio clip. Choose a shorter clip.");
+            if (!budget.Reserve(artifact.MimeType, artifact.MediaInfo))
+                throw new InvalidDataException("Audio exceeds the request budget. Attach fewer or shorter clips.");
+        }
+    }
+
+    private async Task StoreInputImagesAsync(
+        IReadOnlyList<InputImageBlock> images, List<FilePart> files, CancellationToken ct)
+    {
         for (var index = 0; index < images.Count; index++)
         {
             var image = images[index];
@@ -739,7 +796,6 @@ public sealed class SessionRuntime : IAsyncDisposable
                 Convert.FromBase64String(image.Base64Data), ct).ConfigureAwait(false);
             files.Add(new FilePart(StrongId.NewPartId(), artifact.Uri, artifact.MimeType, artifact.FileName));
         }
-        return files;
     }
 
     private async Task EnqueueInputAsync(PendingTurnInput input)
@@ -1308,7 +1364,8 @@ public sealed class SessionRuntime : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(input.Command!.Text))
             parts.Add(new TextPart(StrongId.NewPartId(), input.Command.Text));
         else if (presentation == MessagePresentation.UserSteer)
-            parts.Add(new TextPart(StrongId.NewPartId(), "[Attached images]"));
+            parts.Add(new TextPart(StrongId.NewPartId(), input.Images?.Any(file => MediaFormats.CanonicalMimeType(file.MimeType) is not null) == true
+                ? "[Attached media]" : "[Attached images]"));
         if (input.Images is { } images)
             parts.AddRange(images);
         return new ConversationMessage(StrongId.NewMessageId(), MessageRole.User, parts,
@@ -1344,6 +1401,7 @@ public sealed class SessionRuntime : IAsyncDisposable
             _lastProviderUsage = null;
             _usageAnchorIndex = -1;
             _contextModelId = model.Descriptor.FullId;
+            _rejectedMedia.Clear();
         }
         var initialRequest = await AssembleContextAsync(history, options, model, turnCt).ConfigureAwait(false);
         var (effectiveTokens, _) = EstimateContextTokens(initialRequest, history);
@@ -1408,9 +1466,13 @@ public sealed class SessionRuntime : IAsyncDisposable
         await PublishContextUsageAsync(request, requestTokens, contextWindow, source).ConfigureAwait(false);
         var requestAnchorIndex = history.Count;
 
+        Dictionary<string, InputVideoReferenceBlock>? videoSources = null;
+        if (model.SupportsClientVideo)
+            foreach (var block in request.Request.Messages.SelectMany(message => message.Content).OfType<InputVideoReferenceBlock>())
+                (videoSources ??= new(StringComparer.Ordinal)).TryAdd(block.VideoId, block);
         await using var streamingTools = new StreamingToolCoordinator(
             _deps.Tools, _toolExecutor, _toolRunner,
-            (call, _) => ValueTask.FromResult(CreateToolExecutionContext(call)),
+            (call, _) => ValueTask.FromResult(CreateToolExecutionContext(call) with { VideoSources = videoSources }),
             notification => HandleToolNotificationAsync(turnId, notification), turnCt);
         var (accumulator, generationElapsed) = await StreamModelStepAsync(turnId, model, request, streamingTools, turnCt).ConfigureAwait(false);
 
@@ -1438,6 +1500,18 @@ public sealed class SessionRuntime : IAsyncDisposable
                 return recoveredBatch.StoppedAfterResult ? ModelStepOutcome.Stopped : ModelStepOutcome.ContinueWithTools;
             }
             LastTurnError = failure.Message;
+            switch (failure.ProviderCode)
+            {
+                case "subscription_sharing_unsupported_capability":
+                    ExcludeRejectedMedia(request.Request, audio: true, allBatches: true);
+                    break;
+                case "invalid_audio" or "invalid_audio_format" or "invalid_audio_input" or "audio_too_large" or "audio_decode_error":
+                    ExcludeRejectedMedia(request.Request, audio: true);
+                    break;
+                case "video_too_large" or "invalid_video":
+                    ExcludeRejectedMedia(request.Request, audio: false);
+                    break;
+            }
             await EmitAsync(new ModelRequestFailedEvent(turnId, failure, 1), persist: false).ConfigureAwait(false);
             if (failure.Kind == ModelFailureKind.ContextOverflow)
             {
@@ -2221,9 +2295,7 @@ public sealed class SessionRuntime : IAsyncDisposable
     {
         var custom = _deps.Options.CustomSystemPromptFactory?.Invoke(Shell) ?? _deps.Options.CustomSystemPrompt;
         var currentDate = EnvironmentSections.FormatLocalIsoDate(_deps.Clock.GetLocalNow().LocalDateTime);
-        var media = hydrateMedia
-            ? await LoadSessionMediaAsync(history, cancellationToken).ConfigureAwait(false)
-            : await DescribeAvailableSessionMediaAsync(history, cancellationToken).ConfigureAwait(false);
+        var media = await LoadSessionMediaAsync(history, model, hydrateMedia, cancellationToken).ConfigureAwait(false);
         var visibleContracts = _deps.Tools.VisibleContractsFor(model?.Descriptor.Properties);
         var skillToolAvailable = ContractListContains(visibleContracts, "Skill");
         string? skillsListing = null;
@@ -2256,39 +2328,71 @@ public sealed class SessionRuntime : IAsyncDisposable
             CurrentDate: currentDate,
             Media: media,
             InlineToolResultImages: model?.InlineToolResultImages ?? false,
+            InlineToolResultAudio: model?.SupportsAudioToolResult ?? false,
             UseMidConversationSystem: model?.Descriptor.Properties.SupportsMidConversationSystem ?? false,
             CacheAffinity: new ModelCacheAffinity(_record.Id.Value, _record.ParentSessionId?.Value)));
     }
 
-    // Empty image payloads are budget-only; missing artifacts must keep their text fallback.
-    private async Task<Dictionary<string, MediaPayload>?> DescribeAvailableSessionMediaAsync(
-        IReadOnlyList<ConversationMessage> history, CancellationToken cancellationToken)
+    private void ExcludeRejectedMedia(ModelRequest request, bool audio, bool allBatches = false)
     {
-        var media = ContextBuilder.DescribeMedia(history);
-        if (media is null)
-            return null;
-        foreach (var uri in media.Keys.ToArray())
+        // A subscription rejection applies to audio across the request, not just the most recent clip.
+        for (var i = request.Messages.Count - 1; i >= 0; i--)
         {
-            if (!await _deps.Artifacts.ExistsAsync(uri, cancellationToken).ConfigureAwait(false))
-                media.Remove(uri);
+            var found = false;
+            foreach (var block in request.Messages[i].Content)
+            {
+                switch (block)
+                {
+                    case InputAudioBlock clip when audio:
+                        Exclude(clip.ArtifactUri);
+                        break;
+                    case InputVideoReferenceBlock video when !audio:
+                        Exclude(video.ArtifactUri);
+                        break;
+                    case InputToolResultBlock result:
+                        if (audio && result.Audio is { } clips)
+                            foreach (var item in clips) Exclude(item.ArtifactUri);
+                        if (result.VideoOutput is { } segment && (!audio || segment.MediaInfo?.HasAudio == true))
+                            Exclude(segment.ArtifactUri);
+                        break;
+                }
+            }
+            if (found && !allBatches) return;
+
+            void Exclude(string? uri)
+            {
+                if (uri is null) return;
+                if (_rejectedMedia.Count >= 64) _rejectedMedia.Remove(_rejectedMedia.First());
+                _rejectedMedia.Add(uri);
+                found = true;
+            }
         }
-        return media;
     }
 
-    // Payloads remain request-local; models without image support retain the adapter downgrade.
+    private static bool RequiresAudioFile(string type, MediaInfo? info) => type.StartsWith("audio/", StringComparison.Ordinal)
+        && MediaFormats.AudioUrlBytes(type, info?.ByteLength ?? 0) > MediaFormats.MaxAudioUrlBytes;
+
     private async Task<Dictionary<string, MediaPayload>?> LoadSessionMediaAsync(
-        IReadOnlyList<ConversationMessage> history, CancellationToken cancellationToken)
+        IReadOnlyList<ConversationMessage> history, IChatModel? model, bool hydrate, CancellationToken cancellationToken)
     {
-        var media = ContextBuilder.DescribeMedia(history);
-        if (media is null)
-            return null;
-        foreach (var (uri, description) in media.ToArray())
+        var media = ContextBuilder.DescribeMedia(history, model?.SupportsAudioInput == true, model?.SupportsClientVideo == true);
+        if (media is null) return null;
+        var store = _deps.Artifacts;
+        var budget = new MediaBudget();
+        foreach (var (uri, item) in media.ToArray())
         {
-            var bytes = await _deps.Artifacts.TryLoadAsync(uri, cancellationToken).ConfigureAwait(false);
-            if (bytes is not { } data)
+            if (hydrate && ModelImageFormats.CanonicalMimeType(item.MimeType) is not null)
+            {
+                if (await store.TryLoadAsync(uri, cancellationToken).ConfigureAwait(false) is { } data)
+                    media[uri] = item with { Base64Data = Convert.ToBase64String(data.Span) };
+                else
+                    media.Remove(uri);
+            }
+            else if (_rejectedMedia.Contains(uri) || (model?.SupportsAudioFiles != true && RequiresAudioFile(item.MimeType, item.Info))
+                || !await store.ExistsAsync(uri, cancellationToken).ConfigureAwait(false) || !budget.Reserve(item.MimeType, item.Info))
                 media.Remove(uri);
-            else
-                media[uri] = description with { Base64Data = Convert.ToBase64String(data.Span) };
+            else if (hydrate)
+                media[uri] = item with { OpenRead = ct => store.OpenReadAsync(uri, ct) };
         }
         return media;
     }

@@ -13,6 +13,7 @@ internal sealed class StdioMcpTransport : IMcpTransport
 
     private readonly Process _process;
     private readonly StreamWriter _stdin;
+    private readonly McpLineReader _stdout;
     private readonly Task _stderrPump;
     private readonly ILogger _logger;
     private readonly string _serverName;
@@ -49,6 +50,7 @@ internal sealed class StdioMcpTransport : IMcpTransport
             _process.StandardInput.BaseStream,
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
             bufferSize: 4096);
+        _stdout = new McpLineReader(_process.StandardOutput);
         _stderrPump = Task.Run(PumpStandardErrorAsync);
     }
 
@@ -109,7 +111,7 @@ internal sealed class StdioMcpTransport : IMcpTransport
     {
         try
         {
-            return await _process.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            return await _stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
@@ -160,11 +162,65 @@ internal sealed class StdioMcpTransport : IMcpTransport
     {
         try
         {
-            while (await _process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line)
-                _logger.LogInformation("MCP server '{ServerName}' stderr: {Line}", _serverName, line);
+            // Servers may echo complete tool responses, including the media payload, to stderr.
+            var stderr = _process.StandardError.BaseStream;
+            if (await stderr.ReadAsync(new byte[4096]).ConfigureAwait(false) != 0)
+            {
+                _logger.LogInformation("MCP server '{ServerName}' wrote to stderr; content omitted.", _serverName);
+                await stderr.CopyToAsync(Stream.Null).ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
+        }
+    }
+}
+
+internal sealed class McpLineReader(TextReader reader, int maxChars = 16 * 1024 * 1024)
+{
+    private readonly char[] _buffer = new char[4096];
+    private int _start;
+    private int _end;
+    private bool _afterCarriageReturn;
+
+    public async Task<string?> ReadLineAsync(CancellationToken cancellationToken)
+    {
+        StringBuilder? line = null;
+        while (true)
+        {
+            if (_start == _end)
+            {
+                _end = await reader.ReadAsync(_buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                _start = 0;
+                if (_end == 0)
+                    return line?.ToString();
+            }
+
+            if (_afterCarriageReturn)
+            {
+                _afterCarriageReturn = false;
+                if (_buffer[_start] == '\n')
+                {
+                    _start++;
+                    continue;
+                }
+            }
+
+            var separator = _buffer.AsSpan(_start, _end - _start).IndexOfAny('\r', '\n');
+            var length = separator < 0 ? _end - _start : separator;
+            if (length > maxChars - (line?.Length ?? 0))
+                throw new InvalidDataException("MCP message exceeds the transport size limit.");
+            if (separator >= 0)
+            {
+                var result = line is null
+                    ? new string(_buffer, _start, length)
+                    : line.Append(_buffer, _start, length).ToString();
+                _afterCarriageReturn = _buffer[_start + length] == '\r';
+                _start += length + 1;
+                return result;
+            }
+            (line ??= new StringBuilder()).Append(_buffer, _start, length);
+            _start = _end;
         }
     }
 }

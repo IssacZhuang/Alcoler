@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using Alcoler.Contracts.Browser;
+using Alcoler.Contracts.Models;
 
 namespace Alcoler.Browser.Automation;
 
@@ -286,12 +287,14 @@ public sealed partial class CdpBrowserAutomation
                 finally{image?.close();}
               }
               const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.readAsDataURL(blob);});
-              return {type:blob.type,data:data.slice(data.indexOf(',')+1),converted,warning};
+              return {type:blob.type,data:data.slice(data.lastIndexOf(',')+1),converted,warning};
             }
             """, [D(("value", url)), D(("value", MaxMedia))], ct, true);
         var value = RemoteValue(result);
         var data = DecodeBounded(RequiredString(value, "data"), MaxMedia);
-        var fileName = SafeFileName(String(input, "fileName") ?? "media.bin");
+        var type = String(value, "type") ?? "application/octet-stream";
+        type = MediaFormats.CanonicalMimeType(type) ?? type;
+        var fileName = SafeFileName(String(input, "fileName") ?? $"media.{MediaFormats.Extension(type) ?? "bin"}");
         var converted = Boolean(value, "converted");
         if (converted)
         {
@@ -299,7 +302,7 @@ public sealed partial class CdpBrowserAutomation
             fileName = stem[..Math.Min(stem.Length, 124)] + ".png";
         }
         return new(true, Text: converted ? "Downloaded image converted to PNG for model compatibility." : String(value, "warning"),
-            Media: data, MediaType: String(value, "type") ?? "application/octet-stream", MediaFileName: fileName);
+            Media: data, MediaType: type, MediaFileName: fileName);
     }
 
     private static byte[] DecodeBounded(string base64, int maxBytes)

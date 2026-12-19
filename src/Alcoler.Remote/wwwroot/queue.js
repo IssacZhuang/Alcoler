@@ -1,12 +1,12 @@
 import { artifactBlob } from './api.js';
-import { blobToBase64 } from './composer.js';
+import { restoreAttachment } from './composer.js';
 import { renderQueue } from './render.js';
 
 export async function loadQueuedImages(images, { signal } = {}) {
   return Promise.all((images || []).map(async image => {
     const blob = await artifactBlob(image.artifactUri, image.mimeType, { signal });
     signal?.throwIfAborted();
-    return { mimeType: image.mimeType || blob.type, base64Data: await blobToBase64(blob) };
+    return restoreAttachment(image, blob);
   }));
 }
 
@@ -73,6 +73,7 @@ export class QueuedMessages {
     if (edit) {
       this.editing = true;
       this.composer.setDisabled(true);
+      if (queued.images?.length) this.composer.showTransfer?.('Restoring attachments...');
     }
     this.refresh();
     let removing = false;

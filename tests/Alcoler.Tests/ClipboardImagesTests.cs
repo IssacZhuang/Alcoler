@@ -139,6 +139,55 @@ public sealed class ClipboardImagesTests
     }
 
     [AvaloniaFact]
+    public async Task MixedFileClipboard_PrefersAllFilesOverPreview_EnforcesSharedAttachmentLimit()
+    {
+        using var scope = UseImageDecoder();
+        var png = CreatePng();
+        var ignored = new FakeFile("ignored.exe", () => throw new InvalidOperationException());
+        var clipboard = new FakeClipboard((DataFormats.Files, new IStorageItem[]
+        {
+            new FakeFile("picture.png", () => new MemoryStream(png)),
+            new FakeFile("audio.MP3", () => new MemoryStream([1, 2, 3])),
+            new FakeFile("video.mov", () => new MemoryStream([4, 5, 6])),
+            ignored,
+        }), ("image/png", png));
+        using var batch = await ComposerClipboardImages.ReadAttachmentsAsync(clipboard, 8);
+        Assert.True(batch.HasUnsupported);
+        Assert.False(ignored.WasOpened);
+        Assert.Equal("picture.png", Assert.Single(batch.Images).Name);
+        Assert.Equal(["audio/mpeg", "video/quicktime"], batch.Media.Select(item => item.MimeType));
+        Assert.Equal([DataFormats.Files], clipboard.RequestedFormats);
+        var composer = new ComposerViewModel();
+        try
+        {
+            batch.TransferTo(composer);
+            Assert.Equal(5, composer.RemainingAttachments);
+            Assert.NotNull(composer.InputError);
+            var excess = Enumerable.Range(0, 6).Select(_ => new FakeFile("more.wav", () => throw new InvalidOperationException())).ToArray();
+            await Assert.ThrowsAsync<InvalidDataException>(() => ComposerClipboardImages.ReadFilesAsync(excess, composer.RemainingAttachments));
+            Assert.All(excess, item => Assert.False(item.WasOpened));
+        }
+        finally
+        {
+            composer.ClearAttachments();
+        }
+    }
+
+    [Theory]
+    [InlineData("large.wav", MediaFormats.MaxAudioBytes)]
+    [InlineData("large.mp4", MediaFormats.MaxVideoBytes)]
+    public async Task LargeMedia_RejectsBeforeReadingFileOrStream(string fileName, int maxBytes)
+    {
+        var file = new FakeFile(fileName, () => throw new InvalidOperationException(), (ulong)maxBytes + 1);
+        await Assert.ThrowsAsync<InvalidDataException>(() => ComposerClipboardImages.ReadFilesAsync([file], 8));
+        Assert.False(file.WasOpened);
+        using var stream = new SizeOnlyStream(maxBytes + 1L);
+        var unknownSize = new FakeFile(fileName, () => stream);
+        await Assert.ThrowsAsync<InvalidDataException>(() => ComposerClipboardImages.ReadFilesAsync([unknownSize], 8));
+        Assert.False(stream.WasRead);
+    }
+
+    [AvaloniaFact]
     public async Task ReadAsync_OversizedFile_RejectsBeforeOpening()
     {
         var file = new FakeFile("large.png", () => throw new InvalidOperationException(), ComposerImageAttachment.MaxImageBytes + 1ul);
@@ -231,6 +280,53 @@ public sealed class ClipboardImagesTests
         var exception = Assert.Throws<InvalidDataException>(() => ComposerImageAttachment.FromBytes(png, "image/png", "huge.png"));
 
         Assert.Contains("megapixels", exception.Message);
+    }
+
+    [AvaloniaFact]
+    public async Task Composer_PasteAudioAndDropVideo_RetainsTextAndSubmitsBoth()
+    {
+        var (conversation, runtime, store) = CreateConversation();
+        using var projection = store;
+        using var host = conversation;
+        host.ConfigureModel(new ModelChoice("openai-responses", "model", "Model", new ModelProperties(SupportsAudio: true, SupportsVideo: true)));
+        host.Composer.Draft = "Review this";
+        var view = new ComposerView { DataContext = host };
+        var window = new Window { Content = view };
+        window.Show();
+        var clipboard = window.Clipboard!;
+        try
+        {
+            var data = new DataObject();
+            data.Set(DataFormats.Files, new IStorageItem[] { new FakeFile("voice.m4a", () => new MemoryStream([1])) });
+            data.Set(DataFormats.Text, "not pasted");
+            await clipboard.SetDataObjectAsync(data);
+            var input = view.FindControl<TextBox>("InputBox")!;
+            input.Paste();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (host.Composer.IsAttaching)
+                await Task.Delay(10, timeout.Token);
+            Assert.Equal("voice.m4a", Assert.Single(host.Composer.MediaAttachments).Name);
+
+            var dropData = new DataObject();
+            dropData.Set(DataFormats.Files, new IStorageItem[] { new FakeFile("clip.mp4", () => new MemoryStream([2])) });
+            var drop = new DragEventArgs(DragDrop.DropEvent, dropData, input, default, KeyModifiers.None);
+            input.RaiseEvent(drop);
+            Assert.True(drop.Handled);
+            while (host.Composer.IsAttaching)
+                await Task.Delay(10, timeout.Token);
+            Assert.Equal(2, host.Composer.MediaAttachments.Count);
+            await host.SendAsync();
+            var send = Assert.IsType<SendTextCommand>(Assert.Single(runtime.Submitted));
+            Assert.Equal("Review this", send.Text);
+            Assert.Equal(["voice.m4a", "clip.mp4"], send.Media!.Select(file => file.FileName));
+            Assert.False(host.Composer.HasAttachments);
+        }
+        finally
+        {
+            host.Composer.ClearAttachments();
+            await clipboard.ClearAsync();
+            window.Close();
+        }
     }
 
     [AvaloniaFact]

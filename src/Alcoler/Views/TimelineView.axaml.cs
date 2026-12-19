@@ -506,6 +506,15 @@ public partial class TimelineView : UserControl
         flyout.ShowAt(button);
     }
 
+    private async void OnOpenMediaClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: TimelineMediaItem media } || _conversation is not { } conversation
+            || TopLevel.GetTopLevel(this)?.DataContext is not WorkbenchViewModel workbench)
+            return;
+        e.Handled = true;
+        await workbench.OpenMediaPreviewAsync(media.Name, media.MimeType, () => conversation.OpenArtifactAsync(media.ArtifactUri));
+    }
+
     private async void OnCopyUserMessageClick(object? sender, RoutedEventArgs e)
     {
         if (sender is not Button { DataContext: UserMessageItemViewModel item })

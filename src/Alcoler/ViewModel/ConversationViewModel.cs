@@ -12,6 +12,7 @@ using Alcoler.Contracts.Subagents;
 using Alcoler.Kernel.Workflows;
 using Alcoler.Localization;
 using Alcoler.Stores;
+using Alcoler.Ui;
 using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace Alcoler.ViewModel;
@@ -290,9 +291,9 @@ public sealed partial class ConversationViewModel : ObservableObject, IComposerH
                     Composer.IsTurnActive ? (PermissionMode?)null : Composer.Mode,
                     Composer.IsTurnActive ? (bool?)null : Composer.PlanEnabled, workflows);
             },
-            BuildCommandAsync = (state, text, images) => Task.FromResult(new SendTextCommand(
+            BuildCommandAsync = (state, text, images, media) => Task.FromResult(new SendTextCommand(
                 StrongId.NewCommandId(), SessionId, _store.Revision, text, ModelSelection: state.Selection,
-                Mode: state.Mode, Images: images, Workflows: state.Workflows, PlanEnabled: state.PlanEnabled)),
+                Mode: state.Mode, Images: images, Workflows: state.Workflows, PlanEnabled: state.PlanEnabled, Media: media)),
             SubmitCommandAsync = SubmitAsync,
             OnAccepted = state =>
             {
@@ -358,7 +359,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IComposerH
                 Banner = Loc.Get("conversation_queue_unavailable");
                 return;
             }
-            if (!string.IsNullOrWhiteSpace(Composer.Draft) || Composer.HasAttachments)
+            if (!string.IsNullOrWhiteSpace(Composer.Draft) || Composer.HasAttachments || Composer.IsAttaching || Composer.IsSending)
             {
                 Banner = Loc.Get("conversation_queue_withdraw_draft_first");
                 return;
@@ -379,7 +380,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IComposerH
             {
                 RestoreModelSelection(selection);
             }
-            await RestoreImagesAsync(queued.Images,
+            await RestoreAttachmentsAsync(queued.Images,
                 Loc.Get("conversation_subject_queued_message"), Loc.Get("conversation_action_withdrawn"));
         }
         catch (Exception exception)
@@ -398,7 +399,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IComposerH
         {
             return;
         }
-        if (!string.IsNullOrWhiteSpace(Composer.Draft) || Composer.HasAttachments)
+        if (!string.IsNullOrWhiteSpace(Composer.Draft) || Composer.HasAttachments || Composer.IsAttaching || Composer.IsSending)
         {
             Banner = Loc.Get("conversation_rewind_draft_first");
             return;
@@ -414,7 +415,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IComposerH
             }
             Banner = null;
             Composer.Draft = item.Text;
-            await RestoreImagesAsync(item.Images,
+            await RestoreAttachmentsAsync(item.Attachments,
                 Loc.Get("conversation_subject_message"), Loc.Get("conversation_action_rewound"));
         }
         catch (Exception exception)
@@ -498,36 +499,37 @@ public sealed partial class ConversationViewModel : ObservableObject, IComposerH
         }
     }
 
-    private async Task RestoreImagesAsync(
-        IReadOnlyList<FilePart>? images, string subject, string action)
+    internal ValueTask<Stream?> OpenArtifactAsync(string uri) => _artifacts.OpenReadAsync(uri, CancellationToken.None);
+
+    private async Task RestoreAttachmentsAsync(IReadOnlyList<FilePart>? files, string subject, string action)
     {
-        if (images is not { Count: > 0 })
-        {
+        if (files is not { Count: > 0 })
             return;
-        }
-        var restored = new List<ComposerImageAttachment>(images.Count);
+        Composer.IsAttaching = true;
         try
         {
-            foreach (var image in images)
+            using var restored = new ComposerAttachmentBatch();
+            foreach (var file in files.Take(Composer.RemainingAttachments))
             {
-                var data = await _artifacts.TryLoadAsync(image.ArtifactUri, CancellationToken.None);
-                if (data is null)
+                try
                 {
-                    Banner = Loc.Get("conversation_images_lost", subject, action);
+                    await using var stream = await OpenArtifactAsync(file.ArtifactUri);
+                    if (stream is not null)
+                        await restored.ReadAsync(stream, file.MimeType, file.FileName);
+                }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException
+                    or ArgumentException or NotSupportedException)
+                {
                     continue;
                 }
-                restored.Add(ComposerImageAttachment.FromBytes(
-                    data.Value.ToArray(), image.MimeType, image.FileName ?? Loc.Get("conversation_image_fallback")));
             }
+            if (restored.Count < files.Count)
+                Banner = Loc.Get("conversation_attachments_lost", subject, action);
+            restored.TransferTo(Composer);
         }
-        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException
-            or ArgumentException or NotSupportedException)
+        finally
         {
-            Banner = $"The {subject} was {action}, but its images could not be restored. {exception.Message}";
-        }
-        if (restored.Count > 0)
-        {
-            Composer.AddAttachments(restored);
+            Composer.IsAttaching = false;
         }
     }
 
@@ -594,7 +596,12 @@ public sealed partial class ConversationViewModel : ObservableObject, IComposerH
         {
             _currentSelection = selection;
             if (_configuredModel is { } model && model.ProviderId == selection?.ProviderId && model.ModelId == selection.ModelId)
+            {
+                Composer.ConfigureAttachments(model);
                 ThoughtLevels = model.Properties?.ReasoningLevels ?? [];
+            }
+            else
+                Composer.ConfigureAttachments(null);
             ThoughtLevel = selection?.Options?.ReasoningLevel ?? "off";
         }
         finally
@@ -611,6 +618,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IComposerH
     public void ConfigureModel(ModelChoice choice, bool useDefaultReasoning = false)
     {
         _configuredModel = choice;
+        Composer.ConfigureAttachments(choice);
         _applyingState = true;
         try
         {

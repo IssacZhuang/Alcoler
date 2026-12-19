@@ -779,7 +779,7 @@ function artifactHtml(media) {
   const link = `<a class="artifact-link" href="#" ${attrs} download="${esc(name)}" referrerpolicy="no-referrer">${esc(name)}<span class="artifact-mime">${esc(mime || 'Download file')}</span></a>`;
   const kind = mime.startsWith('audio/') ? 'audio' : mime.startsWith('video/') ? 'video' : '';
   if (!kind) return link;
-  return `<figure class="media-attachment"><${kind} controls preload="none" ${attrs} aria-label="${esc(name)}"></${kind}><button type="button" class="link-btn media-play" aria-label="${esc('Play ' + name)}">Play ${kind}</button><figcaption>${link}</figcaption></figure>`;
+  return `<figure class="media-attachment"><${kind} controls preload="none" ${kind === 'video' ? 'playsinline ' : ''}${attrs} aria-label="${esc(name)}"></${kind}><button type="button" class="link-btn media-play" aria-label="${esc('Play ' + name)}">Play ${kind}</button><figcaption>${link}</figcaption></figure>`;
 }
 
 function rowActions(actions) {
@@ -789,8 +789,8 @@ function rowActions(actions) {
 
 function userHtml(row) {
   let h = row.text ? `<div class="user-text">${esc(row.text)}</div>` : '';
-  const imgs = row.images || [];
-  if (imgs.length) h += `<div class="msg-images">${imgs.map(imgThumb).join('')}</div>`;
+  const files = row.images || [];
+  if (files.length) h += `<div class="msg-images">${files.map(artifactHtml).join('')}</div>`;
   if (row.canRewind) h += rowActions([['rewind', 'Rewind to this message']]);
   return h;
 }
@@ -1238,10 +1238,13 @@ export function renderQueue(container, queue, ctx) {
     item.dataset.commandId = q.commandId;
     const text = document.createElement('span');
     text.className = 'qtext';
-    const images = q.images?.length || 0;
-    const label = q.text || (images ? `${images} image${images === 1 ? '' : 's'}` : 'Empty message');
+    const files = q.images || [];
+    const media = files.filter(file => /^(audio|video)\//i.test(file.mimeType));
+    const summary = media.length ? (files.length === 1 && media[0].fileName || `${files.length} attachment${files.length === 1 ? '' : 's'}`)
+      : files.length ? `${files.length} image${files.length === 1 ? '' : 's'}` : 'Empty message';
+    const label = q.text || summary;
     text.textContent = truncate(label, 160);
-    text.title = label;
+    text.title = media.length && q.text ? `${label}\n${media.map(file => file.fileName || file.mimeType).join(', ')}` : label;
     item.appendChild(text);
     const actions = document.createElement('div');
     actions.className = 'qactions';

@@ -17,3 +17,6 @@ artifacts/
 
 # Windows reserved device name artifact
 nul
+
+# macOS Finder metadata
+.DS_Store

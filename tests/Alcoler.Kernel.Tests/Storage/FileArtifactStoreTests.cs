@@ -36,6 +36,23 @@ public sealed class FileArtifactStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task SegmentCache_EvictsOnlyDerivedClipsWithinOneSession()
+    {
+        var store = NewStore();
+        var session = new SessionId("sess_clips");
+        var type = Alcoler.Contracts.Models.VideoReadOutput.MimeType;
+        var other = await store.SaveAsync(new SessionId("other"), "read.json", type, "{}"u8.ToArray(), default);
+        var original = await store.SaveAsync(session, "a.video-segment", "text/plain", new byte[] { 1 }, default);
+        var clips = new List<ArtifactReference>();
+        for (var i = 0; i < 40; i++)
+            clips.Add(await store.SaveAsync(session, "read.json", type, "{}"u8.ToArray(), default));
+        Assert.True(await store.ExistsAsync(original.Uri, default));
+        Assert.True(await store.ExistsAsync(other.Uri, default));
+        Assert.True(await store.ExistsAsync(clips[^1].Uri, default));
+        Assert.Equal(33, Directory.GetFiles(Path.Combine(ArtifactsRoot, session.Value)).Length);
+    }
+
+    [Fact]
     public async Task Save_SameFileNameTwice_DoesNotOverwrite()
     {
         var store = NewStore();

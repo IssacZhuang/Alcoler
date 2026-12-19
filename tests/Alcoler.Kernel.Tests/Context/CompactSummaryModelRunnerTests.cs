@@ -114,6 +114,28 @@ public class CompactSummaryModelRunnerTests
     }
 
     [Fact]
+    public void MediaRetryProjection_DropsNativeVideoCallsWithTheirSourceAndPreservesOrdinaryTools()
+    {
+        var audio = new InputAudioBlock("audio/wav", "AQID");
+        var clip = new InputVideoReferenceBlock("clip", "demo.webm");
+        var read = new InputToolCallBlock(StrongId.NewToolCallId(), VideoReadOutput.ReadTool,
+            System.Text.Json.JsonElement.Parse("""{"type":"video_read_call","video_id":"clip"}"""));
+        var segment = new InputToolResultBlock(read.Id, "", VideoOutput: new VideoReadOutput(null));
+        var other = new InputToolResultBlock(StrongId.NewToolCallId(), "ordinary", Audio: [audio]);
+        var request = Request with { Messages = [new ModelInputMessage(MessageRole.User, [clip, audio]),
+            new ModelInputMessage(MessageRole.Assistant, [read]), new ModelInputMessage(MessageRole.User, [segment, other])] };
+        var projected = CompactSummaryModelRunner.ProjectMediaForRetry(request);
+        var content = projected.Messages.SelectMany(message => message.Content).ToArray();
+        Assert.All(content[..^1], block => Assert.IsType<InputTextBlock>(block));
+        var result = Assert.IsType<InputToolResultBlock>(content[^1]);
+        Assert.Equal(other.Id, result.Id);
+        Assert.Null(result.Audio);
+        Assert.Contains("[audio]", result.Content);
+        Assert.NotNull(segment.VideoOutput);
+        Assert.Same(projected, CompactSummaryModelRunner.ProjectMediaForRetry(projected));
+    }
+
+    [Fact]
     public async Task EmptyOtherFinish_FallsBackButRawStopReasonMakesResponseComplete()
     {
         var malformed = new Model([new ModelStreamFinished(ModelFinishReason.Other)]);

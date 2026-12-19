@@ -9,6 +9,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using Avalonia.VisualTree;
 
 namespace Alcoler.Views;
@@ -25,7 +26,6 @@ public partial class ComposerView : UserControl
     private string? _dismissedSkillToken;
     private bool _recallingHistory;
     private string? _historyRecallText;
-    private bool _pasting;
     private IReadOnlyList<ModelChoice>? _modelMenuSource;
     private MenuFlyout? _builtModelMenu;
     private readonly List<ModelMenuGroup> _modelMenuGroups = [];
@@ -52,6 +52,9 @@ public partial class ComposerView : UserControl
         // Tunneling is required to observe plain Enter before the TextBox consumes it as a newline.
         InputBox.AddHandler(KeyDownEvent, OnInputKeyDown, RoutingStrategies.Tunnel);
         InputBox.PastingFromClipboard += OnPastingFromClipboard;
+        DragDrop.SetAllowDrop(this, true);
+        AddHandler(DragDrop.DragOverEvent, OnDragOver, RoutingStrategies.Bubble, handledEventsToo: true);
+        AddHandler(DragDrop.DropEvent, OnDrop, RoutingStrategies.Bubble, handledEventsToo: true);
         InputBox.TemplateApplied += (_, _) => _inputPresenter = FindInputPresenter();
         InputBox.TextChanged += (_, _) => UpdateSkillSuggestions();
         InputBox.PropertyChanged += (_, e) =>
@@ -259,6 +262,10 @@ public partial class ComposerView : UserControl
                     vision = new TextBlock { Text = Loc.Get("composer_vision"), FontSize = 11, Opacity = .6 };
                     header.Children.Add(vision);
                 }
+                if (choice.SupportsAudio)
+                    header.Children.Add(new TextBlock { Text = Loc.Get("models_audio"), FontSize = 11, Opacity = .6 });
+                if (choice.SupportsVideo)
+                    header.Children.Add(new TextBlock { Text = Loc.Get("models_video"), FontSize = 11, Opacity = .6 });
                 var item = new MenuItem
                 {
                     Header = header,
@@ -537,18 +544,79 @@ public partial class ComposerView : UserControl
         InputBox.Focus();
     }
 
-    private async void OnPastingFromClipboard(object? sender, RoutedEventArgs e)
+    private async void OnAttachClick(object? sender, RoutedEventArgs e)
     {
-        if (_pasting || ViewModel is not { } host || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard)
+        if (TopLevel.GetTopLevel(this)?.StorageProvider is not { } storage)
+            return;
+        var title = Loc.Get("composer_attach");
+        await AttachAsync(async remaining =>
+        {
+            var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = title,
+                AllowMultiple = true,
+                FileTypeFilter = [new FilePickerFileType(title)
+                {
+                    Patterns = ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp",
+                        .. MediaFormats.Extensions.Select(extension => $"*.{extension}")],
+                    AppleUniformTypeIdentifiers = ["public.image", "public.audio", "public.movie"],
+                    MimeTypes = ["image/*", "audio/*", "video/*"],
+                }],
+            });
+            return await ComposerClipboardImages.ReadFilesAsync(files, remaining);
+        });
+    }
+
+    private void OnDragOver(object? sender, DragEventArgs e)
+    {
+        if (!e.Data.Contains(DataFormats.Files))
+            return;
+        e.DragEffects = ViewModel is { Composer.IsAttaching: false } ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private async void OnDrop(object? sender, DragEventArgs e)
+    {
+        if (!e.Data.Contains(DataFormats.Files))
             return;
         e.Handled = true;
-        _pasting = true;
+        await AttachAsync(remaining => ComposerClipboardImages.ReadFilesAsync(e.Data.GetFiles() ?? [], remaining));
+    }
+
+    private async Task AttachAsync(Func<int, Task<ComposerAttachmentBatch>> read)
+    {
+        if (ViewModel?.Composer is not { IsAttaching: false } composer)
+            return;
+        composer.IsAttaching = true;
         try
         {
-            var images = await ComposerClipboardImages.ReadAsync(clipboard);
-            if (images.Count > 0)
-                host.Composer.AddAttachments(images);
-            else if (await clipboard.GetTextAsync() is { } text && ReferenceEquals(host, ViewModel))
+            using var batch = await read(composer.RemainingAttachments);
+            if (ReferenceEquals(composer, ViewModel?.Composer))
+            {
+                if (batch.Count > 0 || batch.HasUnsupported)
+                    batch.TransferTo(composer);
+                InputBox.Focus();
+            }
+        }
+        catch (Exception exception)
+        {
+            composer.InputError = Loc.Get("composer_attach_failed", exception.Message);
+        }
+        finally
+        {
+            composer.IsAttaching = false;
+        }
+    }
+
+    private async void OnPastingFromClipboard(object? sender, RoutedEventArgs e)
+    {
+        if (ViewModel is not { } host || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard)
+            return;
+        e.Handled = true;
+        await AttachAsync(async remaining =>
+        {
+            var batch = await ComposerClipboardImages.ReadAttachmentsAsync(clipboard, remaining);
+            if (batch.Count == 0 && !batch.HasUnsupported && await clipboard.GetTextAsync() is { } text && ReferenceEquals(host, ViewModel))
             {
                 var current = InputBox.Text ?? string.Empty;
                 var start = Math.Min(InputBox.SelectionStart, InputBox.SelectionEnd);
@@ -556,15 +624,20 @@ public partial class ComposerView : UserControl
                 host.Composer.Draft = current[..start] + text + current[end..];
                 InputBox.CaretIndex = start + text.Length;
             }
-        }
-        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            host.Composer.InputError = Loc.Get("composer_paste_failed", exception.Message);
-        }
-        finally
-        {
-            _pasting = false;
-        }
+            return batch;
+        });
+    }
+
+    private async void OnPreviewMediaClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ComposerMediaAttachment media } && _workbench is { } workbench)
+            await workbench.OpenMediaPreviewAsync(media.Name, media.MimeType, () => ValueTask.FromResult<Stream?>(media.OpenRead()));
+    }
+
+    private void OnRemoveMediaClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ComposerMediaAttachment media })
+            ViewModel?.Composer.RemoveAttachment(media);
     }
 
     private async void OnPreviewImageClick(object? sender, RoutedEventArgs e)

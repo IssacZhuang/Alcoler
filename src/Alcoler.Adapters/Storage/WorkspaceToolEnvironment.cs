@@ -36,6 +36,13 @@ public sealed class WorkspaceToolEnvironment : IToolWorkspace
         return Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(Root, path));
     }
 
+    public ValueTask<ArtifactReference> ImportMediaAsync(
+        SessionId sessionId, string fileName, string mimeType, Stream source, CancellationToken cancellationToken) =>
+        _artifactStore.ImportMediaAsync(sessionId, fileName, mimeType, source, cancellationToken);
+
+    public ValueTask<bool> ArtifactExistsAsync(string artifactUri, CancellationToken cancellationToken) =>
+        _artifactStore.ExistsAsync(artifactUri, cancellationToken);
+
     public ValueTask<ArtifactReference> SaveArtifactAsync(
         SessionId sessionId,
         string fileName,

@@ -426,6 +426,22 @@ test('conversation rows preserve escaping, markdown, and reasoning disclosure st
   assert.doesNotMatch(el.innerHTML, /class="thumb"/);
 }));
 
+test('user messages and compact turn summaries render lazy audio/video controls beside image thumbnails', () => withElements(() => {
+  const user = { $type: 'user_message', rowId: 'user', text: '', images: [
+    { artifactUri: 'artifact:photo', mimeType: 'image/png', fileName: 'photo.png' },
+    { artifactUri: 'artifact:sound', mimeType: 'audio/webm', fileName: 'sound.webm' },
+    { artifactUri: 'artifact:movie', mimeType: 'video/mp4', fileName: '<movie>.mp4' },
+  ] };
+  for (const row of [user, { $type: 'turn_summary', rowId: 'summary', user, detailCount: 1 }]) {
+    const html = rowElement(row).innerHTML;
+    assert.equal((html.match(/class="thumb"/g) || []).length, 1);
+    assert.match(html, /<audio controls preload="none" data-artifact="artifact:sound"/);
+    assert.match(html, /<video controls preload="none" playsinline data-artifact="artifact:movie"/);
+    assert.match(html, /download="&lt;movie&gt;\.mp4"/);
+    assert.doesNotMatch(html, /<movie>| src=|token=/);
+  }
+}));
+
 test('rewind and fork actions render only for actionable rows and resolve to their source row', () => withElements(() => {
   const user = { $type: 'user_message', rowId: 'msg_user', text: 'rewind me', canRewind: true };
   const userEl = rowElement(user);

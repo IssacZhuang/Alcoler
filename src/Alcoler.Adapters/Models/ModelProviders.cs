@@ -44,7 +44,9 @@ public sealed class OpenAiResponsesModelProvider(
     string? providerId = null,
     Func<CancellationToken, ValueTask<string>>? accessTokenSource = null) : IModelProvider
 {
-    private static readonly HttpClient SharedClient = ModelProviderCatalog.CreateSharedClient();
+    private static readonly HttpClient SharedClient = new(new SocketsHttpHandler { AllowAutoRedirect = false })
+        { Timeout = Timeout.InfiniteTimeSpan };
+    private readonly ResponsesAudioFiles _audioFiles = new();
 
     public string Kind => "openai-responses";
     public string Id => providerId ?? Kind;
@@ -52,7 +54,7 @@ public sealed class OpenAiResponsesModelProvider(
     public ValueTask<IChatModel> BindAsync(ModelSelection selection, CancellationToken cancellationToken) =>
         ValueTask.FromResult<IChatModel>(new OpenAiResponsesChatModel(SharedClient,
             new OpenAiResponsesModelOptions(selection.ModelId, apiKey, baseUrl),
-            ModelProviderCatalog.Resolve(Id, selection, modelProperties), Id, accessTokenSource));
+            ModelProviderCatalog.Resolve(Id, selection, modelProperties), Id, accessTokenSource) { AudioFiles = _audioFiles });
 }
 
 public sealed class ScriptedModelProvider(IChatModel model, string? providerId = null) : IModelProvider
@@ -66,6 +68,10 @@ public sealed class ScriptedModelProvider(IChatModel model, string? providerId =
     private sealed class IdentifiedModel(IChatModel inner, string id) : IChatModel
     {
         public ModelDescriptor Descriptor { get; } = inner.Descriptor with { ProviderId = id };
+        public bool SupportsAudioInput => inner.SupportsAudioInput;
+        public bool SupportsAudioFiles => inner.SupportsAudioFiles;
+        public bool SupportsAudioToolResult => inner.SupportsAudioToolResult;
+        public bool SupportsClientVideo => inner.SupportsClientVideo;
         public void ValidateOptions(ModelCallOptions options) => inner.ValidateOptions(options);
         public IAsyncEnumerable<ModelStreamEvent> StreamAsync(ModelRequest request, CancellationToken cancellationToken) => inner.StreamAsync(request, cancellationToken);
     }

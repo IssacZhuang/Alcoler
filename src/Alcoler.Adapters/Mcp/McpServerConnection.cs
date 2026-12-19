@@ -91,21 +91,15 @@ internal sealed class McpServerConnection : IAsyncDisposable
             cancellationToken).ConfigureAwait(false);
         var called = response.Deserialize(McpJsonContext.Default.McpToolCallResult)
             ?? throw new McpProtocolException($"MCP server '{ServerName}' returned an unreadable tools/call result.");
-        var textParts = new List<string>();
-        if (called.Content is not null)
+        var parts = new List<McpContentPart>();
+        foreach (var part in called.Content ?? [])
         {
-            foreach (var part in called.Content)
-            {
-                if (part is { Type: "text", Text: not null })
-                    textParts.Add(part.Text);
-                else
-                    _logger.LogDebug(
-                        "Ignoring a content part of type '{Type}' from MCP server '{ServerName}'; only text is supported.",
-                        part.Type,
-                        ServerName);
-            }
+            if (part is { Type: "text", Text: not null } or { Type: "audio" })
+                parts.Add(part);
+            else
+                _logger.LogDebug("Ignoring an unsupported content part from MCP server '{ServerName}'.", ServerName);
         }
-        return new McpToolCallOutcome(textParts, called.IsError == true);
+        return new McpToolCallOutcome(parts, called.IsError == true);
     }
 
     public async ValueTask DisposeAsync()

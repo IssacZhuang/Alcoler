@@ -338,19 +338,96 @@ public sealed class CdpBrowserAutomationTests
         using var engine = new CdpBrowserAutomation(page);
         var start = await Execute(engine, "record_start", "{\"maxDurationMs\":100,\"fps\":10}");
         Assert.True(start.Ok, start.Error);
-        BrowserActionResult? status = null;
-        for (var i = 0; i < 50; i++)
-        {
-            await Task.Delay(10);
-            status = await Execute(engine, "record_status", "{}");
-            if (status.Media is not null) break;
-        }
-        Assert.NotNull(status?.Media);
+        var status = await AwaitRecordingAsync(engine);
+        Assert.NotNull(status.Media);
         Assert.Equal("video/webm", status.MediaType);
         var again = await Execute(engine, "record_start", "{\"maxDurationMs\":5000}");
         Assert.True(again.Ok, again.Error);
         var cancel = await Execute(engine, "record_cancel", "{}");
         Assert.Contains("cancelled", cancel.StructuredOutput);
+    }
+
+    [Theory]
+    [InlineData("""{"maxDurationMs":100}""", false, false)]
+    [InlineData("""{"maxDurationMs":100,"audio":false,"audioOnly":false}""", false, false)]
+    [InlineData("""{"maxDurationMs":100,"audio":true}""", true, false)]
+    [InlineData("""{"maxDurationMs":100,"audioOnly":true}""", true, true)]
+    public async Task RecordingIncludesAudioOnlyOnRequestAndSkipsScreenshotsWithoutVideo(string input, bool audio, bool audioOnly)
+    {
+        using var page = new FakePage();
+        using var engine = new CdpBrowserAutomation(page);
+        var start = await Execute(engine, "record_start", input);
+        Assert.True(start.Ok, start.Error);
+        var status = await AwaitRecordingAsync(engine);
+        Assert.True(status.Ok, status.Error);
+        var metadata = Parse(status.StructuredOutput!);
+        Assert.Equal(audio, metadata.GetProperty("audio").GetBoolean());
+        Assert.Equal(audioOnly, metadata.GetProperty("audioOnly").GetBoolean());
+        Assert.Equal(audioOnly ? "audio/webm" : "video/webm", status.MediaType);
+        Assert.Equal("recording.webm", status.MediaFileName);
+        Assert.Equal(new byte[] { 1, 2, 3 }, status.Media);
+        Assert.Equal(!audioOnly, page.Calls.Any(c => c.Method == "Page.captureScreenshot"));
+        var setup = Assert.Single(page.Calls, c => c.Method == "Runtime.callFunctionOn"
+            && c.Parameters.GetProperty("functionDeclaration").GetString()!.Contains("new MediaRecorder"));
+        Assert.Equal(7, setup.Parameters.GetProperty("executionContextId").GetInt32());
+        var args = setup.Parameters.GetProperty("arguments");
+        Assert.Equal(5, args[0].GetProperty("value").GetInt32());
+        Assert.Equal(32 * 1024 * 1024, args[1].GetProperty("value").GetInt32());
+        Assert.Equal(100, args[2].GetProperty("value").GetInt32());
+        var script = setup.Parameters.GetProperty("functionDeclaration").GetString();
+        Assert.DoesNotContain("getUserMedia", script);
+        Assert.DoesNotContain("getDisplayMedia", script);
+        Assert.DoesNotContain("createMediaElementSource", script);
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("dispose")]
+    [InlineData("cancel-start")]
+    [InlineData("navigation")]
+    public async Task InterruptedAudioOnlyRecordingReleasesRendererResources(string phase)
+    {
+        using var page = new FakePage();
+        using var engine = new CdpBrowserAutomation(page);
+        using var cancellation = new CancellationTokenSource();
+        var discarded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        page.AfterSend = method =>
+        {
+            var parameters = page.Calls[^1].Parameters;
+            if (method == "Runtime.evaluate" && parameters.GetProperty("expression").GetString()!.Contains("__alcolerRecording?.cancel()"))
+                discarded.TrySetResult();
+            if (phase == "cancel-start" && method == "Runtime.callFunctionOn") cancellation.Cancel();
+        };
+        var start = new BrowserCommandAction("record_start", Parse("""{"audioOnly":true}"""));
+        if (phase == "cancel-start")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.ExecuteAsync(start, cancellation.Token));
+        else
+        {
+            Assert.True((await engine.ExecuteAsync(start, cancellation.Token)).Ok);
+            Assert.False((await Execute(engine, "record_start", "{}")).Ok);
+            if (phase == "dispose") engine.Dispose();
+            else if (phase == "navigation") page.Emit("Runtime.executionContextsCleared", "{}");
+            else await Execute(engine, "record_cancel", "{}");
+        }
+        await discarded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (phase != "dispose")
+        {
+            var status = await Execute(engine, "record_status", "{}");
+            Assert.Null(status.Media);
+            Assert.Equal(phase == "navigation" ? "failed" : "cancelled", Parse(status.StructuredOutput!).GetProperty("state").GetString());
+        }
+    }
+
+    private static async Task<BrowserActionResult> AwaitRecordingAsync(CdpBrowserAutomation engine)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        BrowserActionResult status;
+        do
+        {
+            await Task.Delay(10, deadline.Token);
+            status = await engine.ExecuteAsync(new BrowserCommandAction("record_status", Parse("{}")), deadline.Token);
+        } while (status.Ok && status.Media is null);
+        return status;
     }
 
     [Fact]
@@ -360,13 +437,7 @@ public sealed class CdpBrowserAutomationTests
         using var engine = new CdpBrowserAutomation(page);
         var start = await Execute(engine, "record_start", "{\"maxDurationMs\":100,\"fps\":10}");
         Assert.True(start.Ok, start.Error);
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        BrowserActionResult status;
-        do
-        {
-            await Task.Delay(10, deadline.Token);
-            status = await engine.ExecuteAsync(new BrowserCommandAction("record_status", Parse("{}")), deadline.Token);
-        } while (status.Ok && status.Media is null);
+        var status = await AwaitRecordingAsync(engine);
         Assert.False(status.Ok);
         Assert.Contains("Recording did not produce media", status.Error);
         Assert.Null(status.Media);
@@ -792,7 +863,17 @@ public sealed class CdpBrowserAutomationTests
                 if (function.Contains("elementFromPoint(x,y)")) return Value(!BlockFrame);
                 if (function.Contains("inspect.call")) return Parse("{\"result\":{\"value\":{\"connected\":true,\"visible\":true,\"enabled\":true,\"editable\":true,\"hit\":true,\"x\":50,\"y\":20,\"left\":10,\"top\":10,\"width\":80,\"height\":20}}}");
                 if (function.Contains("credentials:'include'")) return Value(DownloadedMedia);
-                if (function.Contains("No WebM")) return Parse("{\"result\":{\"value\":{\"mimeType\":\"video/webm\",\"width\":800,\"height\":600}}}");
+                if (function.Contains("No WebM"))
+                {
+                    var args = p.GetProperty("arguments");
+                    var audio = args[3].GetProperty("value").GetBoolean();
+                    var audioOnly = args[4].GetProperty("value").GetBoolean();
+                    return Value(new Dictionary<string, object?>
+                    {
+                        ["mimeType"] = audioOnly ? "audio/webm;codecs=opus" : "video/webm",
+                        ["audio"] = audio, ["audioOnly"] = audioOnly,
+                    });
+                }
                 if (function.Contains("return data.slice")) return Value(RecordingMedia);
                 return Value(true);
             }

@@ -102,10 +102,11 @@ public static class Composition
         var browserActivities = new BrowserActivityBridge(runtime, browser, loggerFactory.CreateLogger<BrowserActivityBridge>());
         // A second artifact store over the shared root is safe: FileArtifactStore is stateless
         // beyond the root path, and BuildRuntimeAsync keeps its own instance private.
+        var remoteArtifacts = new FileArtifactStore(WorkbenchDataPaths.ArtifactsPath);
         var remoteAccess = new RemoteAccessViewModel(
             () => runtime,
             Path.Combine(WorkbenchDataPaths.Root, "remote"),
-            new FileArtifactStore(WorkbenchDataPaths.ArtifactsPath).TryLoadAsync,
+            remoteArtifacts.TryLoadAsync,
             ProductVersion,
             () => BuildRemoteModelCatalog(Volatile.Read(ref currentConfig)),
             async (sessionId, workspaceRoot, cancellationToken) =>
@@ -122,7 +123,8 @@ public static class Composition
             artifactThumbnailGenerator: async (bytes, cancellationToken) =>
                 await ArtifactImageThumbnail.GenerateAsync(bytes, cancellationToken) is { } thumbnail
                     ? new ArtifactThumbnail(thumbnail, ArtifactImageThumbnail.MimeType)
-                    : null);
+                    : null,
+            artifactStreamLoader: remoteArtifacts.OpenReadAsync);
         if (config.Remote?.Enabled == true)
         {
             // Start failures surface through the settings status line, not startup.
@@ -340,12 +342,14 @@ public static class Composition
     {
         var models = config.Providers.Where(provider => provider.Enabled)
             .SelectMany(provider => provider.Models.Where(model => model.Enabled)
-                .Select(model => new RemoteModelChoice(
-                    provider.EffectiveId,
-                    provider.Label,
-                    model.ModelId,
-                    model.DisplayName ?? $"{provider.EffectiveId}:{model.ModelId}",
-                    WorkbenchModelCatalog.Resolve(provider, model).ReasoningLevels ?? [])))
+                .Select(model =>
+                {
+                    var properties = WorkbenchModelCatalog.Resolve(provider, model);
+                    var responses = provider.Kind.Equals("openai-responses", StringComparison.OrdinalIgnoreCase);
+                    return new RemoteModelChoice(provider.EffectiveId, provider.Label, model.ModelId,
+                        model.DisplayName ?? $"{provider.EffectiveId}:{model.ModelId}", properties.ReasoningLevels ?? [],
+                        responses && properties.SupportsAudio, responses && properties.SupportsVideo && properties.SupportsToolCall);
+                }))
             .ToArray();
         return new RemoteModelCatalog(models, WorkbenchModelCatalog.DefaultSelection(config));
     }

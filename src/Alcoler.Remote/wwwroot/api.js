@@ -53,14 +53,17 @@ async function errorFrom(res) {
 
 async function raw(path, { method = 'GET', body, auth = true, signal } = {}) {
   const headers = {};
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (body !== undefined && !(body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(body);
+  }
   if (auth) {
     const t = getToken();
     if (t) headers['Authorization'] = `Bearer ${t}`;
   }
   let res;
   try {
-    res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal });
+    res = await fetch(path, { method, headers, body, cache: 'no-store', signal });
   } catch {
     if (signal?.aborted) throw signal.reason;
     throw new ApiError(0, 'network', 'Network unreachable');
@@ -127,7 +130,17 @@ export function archiveSession(id, archived = true) {
 }
 
 export function sendCommand(id, command) {
-  return json(`/api/sessions/${encodeURIComponent(id)}/commands`, { method: 'POST', body: command });
+  let body = command;
+  if (command.media?.length) {
+    const { media, ...payload } = command;
+    body = new FormData();
+    body.append('command', JSON.stringify(payload));
+    for (const { blob, mimeType, fileName } of media) {
+      const file = blob.type === mimeType ? blob : blob.slice(0, blob.size, mimeType);
+      body.append('media', file, fileName);
+    }
+  }
+  return json(`/api/sessions/${encodeURIComponent(id)}/commands`, { method: 'POST', body });
 }
 
 const artifactCache = new Map();

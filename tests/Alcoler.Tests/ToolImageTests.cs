@@ -51,6 +51,7 @@ public sealed class ToolImageTests
         Assert.Equal(2, item.ImageMedia.Count);
         Assert.Same(first, item.ImageMedia[0]);
         Assert.Same(second, item.ImageMedia[1]);
+        Assert.Equal("movie.mp4", Assert.Single(item.Media).Name);
         Assert.Equal("before\nimage\nafter", item.OutputText);
         Assert.False(item.IsExpanded);
     }

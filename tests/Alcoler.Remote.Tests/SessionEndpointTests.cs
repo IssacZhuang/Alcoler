@@ -40,7 +40,7 @@ public sealed class SessionEndpointTests
         var calls = 0;
         var catalog = new RemoteModelCatalog(
             [
-                new RemoteModelChoice("provider-a", "Friendly Provider", "model-a", "Alpha", ["low", "high"]),
+                new RemoteModelChoice("provider-a", "Friendly Provider", "model-a", "Alpha", ["low", "high"], SupportsAudio: true),
                 new RemoteModelChoice("provider-b", "Other Provider", "model-b", "Beta", []),
             ],
             new ModelSelection("provider-a", "model-a", new ModelCallOptions("high", 8192)));
@@ -62,19 +62,19 @@ public sealed class SessionEndpointTests
             Assert.Equal(HttpStatusCode.OK, first.StatusCode);
             Assert.Equal("no-store", first.Headers.CacheControl?.ToString());
             Assert.Equal(
-                """{"models":[{"providerId":"provider-a","providerLabel":"Friendly Provider","modelId":"model-a","displayName":"Alpha","reasoningLevels":["low","high"]},{"providerId":"provider-b","providerLabel":"Other Provider","modelId":"model-b","displayName":"Beta","reasoningLevels":[]}],"defaultSelection":{"providerId":"provider-a","modelId":"model-a","options":{"reasoningLevel":"high","maxOutputTokens":8192}}}""",
+                """{"models":[{"providerId":"provider-a","providerLabel":"Friendly Provider","modelId":"model-a","displayName":"Alpha","reasoningLevels":["low","high"],"supportsAudio":true,"supportsVideo":false},{"providerId":"provider-b","providerLabel":"Other Provider","modelId":"model-b","displayName":"Beta","reasoningLevels":[],"supportsAudio":false,"supportsVideo":false}],"defaultSelection":{"providerId":"provider-a","modelId":"model-a","options":{"reasoningLevel":"high","maxOutputTokens":8192}}}""",
                 await first.Content.ReadAsStringAsync());
             Assert.Equal(1, Volatile.Read(ref calls));
 
             Volatile.Write(ref catalog, new RemoteModelCatalog(
-                [new RemoteModelChoice("provider-c", "Updated Provider", "model-c", "Gamma", ["medium"])], null));
+                [new RemoteModelChoice("provider-c", "Updated Provider", "model-c", "Gamma", ["medium"], SupportsVideo: true)], null));
 
             using var second = await harness.GetWithTokenAsync("api/models", token);
 
             Assert.Equal(HttpStatusCode.OK, second.StatusCode);
             Assert.Equal("no-store", second.Headers.CacheControl?.ToString());
             Assert.Equal(
-                """{"models":[{"providerId":"provider-c","providerLabel":"Updated Provider","modelId":"model-c","displayName":"Gamma","reasoningLevels":["medium"]}],"defaultSelection":null}""",
+                """{"models":[{"providerId":"provider-c","providerLabel":"Updated Provider","modelId":"model-c","displayName":"Gamma","reasoningLevels":["medium"],"supportsAudio":false,"supportsVideo":true}],"defaultSelection":null}""",
                 await second.Content.ReadAsStringAsync());
             Assert.Equal(2, Volatile.Read(ref calls));
         }

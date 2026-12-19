@@ -1,7 +1,11 @@
 using System.Buffers;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
+using Alcoler.Adapters.Media;
+using Alcoler.Adapters.Storage;
 using Alcoler.Contracts.Conversation;
+using Alcoler.Contracts.Models;
 using Alcoler.Contracts.Tools;
 using Alcoler.Kernel.Context;
 using SkiaSharp;
@@ -25,6 +29,7 @@ public sealed class ReadTool : ITool
     {
         ".7z", ".a", ".bin", ".bz2", ".class", ".dll", ".dmg", ".dylib", ".exe",
         ".gz", ".jar", ".o", ".pyc", ".rar", ".so", ".tar", ".tgz", ".wasm", ".zip",
+        ".aac", ".aif", ".aiff", ".flac", ".opus", ".wma", ".flv", ".mpg", ".mpeg", ".wmv", ".3gp", ".m2ts",
     };
 
     public ToolContract Contract { get; } = new(
@@ -37,8 +42,12 @@ public sealed class ReadTool : ITool
         - You can optionally specify a line offset and limit (especially handy for long files), but it's recommended to read the whole file by not providing these parameters
         - Results are returned using cat -n format, with line numbers starting at 1
         - Reads images (PNG, JPG, …) and presents them visually.
+        - Reads audio (WAV, MP3, M4A, OGG, WebM; up to 100 MiB and 20 minutes). For the whole recording, pass only file_path. Use start_seconds and/or end_seconds for a shorter segment.
+        - For raw mono signed 16-bit little-endian .pcm, specify sample_rate in Hz.
+        - Reads video (MP4, MOV, MKV, AVI, M4V, WebM; up to 512 MiB) as a video reference. Video and audio slicing require FFmpeg and ffprobe. Line ranges are for text only.
+        - Use Read to inspect generated audio and video when verifying playback or rendering.
         - Reading a directory, a missing file, or an empty file returns an error or system reminder rather than content.
-        - Do NOT re-read a file you just edited to verify — Edit/Write would have errored if the change failed, and the harness tracks file state for you.
+        - Do NOT re-read a text file you just edited to verify — Edit/Write would have errored if the change failed, and the harness tracks file state for you.
         """,
         ToolInput.ParseSchema("""
         {
@@ -46,8 +55,11 @@ public sealed class ReadTool : ITool
           "type": "object",
           "properties": {
             "file_path": { "type": "string", "description": "The absolute path to the file to read" },
-            "offset": { "type": "integer", "minimum": 0, "description": "The line number to start reading from. Only provide if the file is too large to read at once" },
-            "limit": { "type": "integer", "minimum": 1, "description": "The number of lines to read. Only provide if the file is too large to read at once." }
+            "offset": { "type": "integer", "minimum": 0, "description": "Text only. The line number to start reading from. Omit to start at the beginning." },
+            "limit": { "type": "integer", "minimum": 1, "description": "Text only. The number of lines to read. Omit for the default limit." },
+            "sample_rate": { "type": "integer", "minimum": 8000, "maximum": 48000, "description": "Required only for raw mono 16-bit little-endian .pcm files, in Hz." },
+            "start_seconds": { "type": "number", "minimum": 0, "description": "Audio only. Start of the segment in seconds, default 0." },
+            "end_seconds": { "type": "number", "exclusiveMinimum": 0, "description": "Audio only. End of the segment in seconds, default the end of the file." }
           },
           "required": ["file_path"],
           "additionalProperties": false
@@ -76,6 +88,16 @@ public sealed class ReadTool : ITool
         {
             return ToolExecutionResult.Text(ex.Message, isError: true);
         }
+
+        if (path.EndsWith(".pcm", StringComparison.OrdinalIgnoreCase))
+            return await ReadMediaAsync(context, path, "audio/pcm", cancellationToken).ConfigureAwait(false);
+        if (context.Input.TryGetProperty("sample_rate", out _))
+            return ToolExecutionResult.Text("sample_rate is only for raw .pcm files.", isError: true);
+        if (MediaFormats.FromFileName(path) is { } mimeType)
+            return await ReadMediaAsync(context, path, mimeType, cancellationToken).ConfigureAwait(false);
+
+        if (context.Input.TryGetProperty("start_seconds", out _) || context.Input.TryGetProperty("end_seconds", out _))
+            return ToolExecutionResult.Text("start_seconds and end_seconds are for audio files only.", isError: true);
 
         if (ImageMimeFromPath(path) is { } imageMime)
             return await ReadImageAsync(context, path, imageMime, cancellationToken).ConfigureAwait(false);
@@ -192,6 +214,101 @@ public sealed class ReadTool : ITool
 
     private static string CurrentDirectory(ToolExecutionContext context) =>
         context.Shell?.CurrentDirectory ?? context.WorkspaceRoot;
+
+    private static async ValueTask<ToolExecutionResult> ReadMediaAsync(
+        ToolExecutionContext context, string path, string mimeType, CancellationToken cancellationToken)
+    {
+        if (!File.Exists(path))
+            return ToolExecutionResult.Text(
+                MissingFileSuggestions.CreateMissingFileMessage(path, CurrentDirectory(context)), isError: true);
+        if (context.Input.TryGetProperty("offset", out _) || context.Input.TryGetProperty("limit", out _))
+            return ToolExecutionResult.Text("offset and limit are for text files only.", isError: true);
+
+        try
+        {
+            var start = Seconds(context.Input, "start_seconds");
+            var end = Seconds(context.Input, "end_seconds");
+            var fileName = Path.GetFileName(path);
+            ArtifactReference artifact;
+            if (mimeType == "audio/pcm")
+            {
+                if (!context.Input.TryGetProperty("sample_rate", out var rate) || rate.ValueKind != JsonValueKind.Number
+                    || !rate.TryGetInt32(out var hz) || hz is < 8000 or > 48000)
+                    throw new InvalidDataException("Specify sample_rate (8000 to 48000 Hz) for mono 16-bit little-endian PCM.");
+                await using var raw = File.OpenRead(path);
+                var duration = raw.Length / (2d * hz);
+                var from = start ?? 0;
+                var until = end ?? duration;
+                if ((raw.Length & 1) != 0 || until > duration || until <= from || until - from > MediaFormats.MaxAudioSeconds)
+                    throw new InvalidDataException("Invalid 16-bit PCM data or range. Choose up to 20 minutes within the file.");
+                var first = (long)Math.Round(from * hz);
+                var samples = (int)(Math.Round(until * hz) - first);
+                if (samples <= 0 || 2 * samples + 44 > MediaFormats.MaxAudioBytes)
+                    throw new InvalidDataException("Select a nonempty PCM segment under 100 MiB.");
+                var bytes = new byte[44 + samples * 2];
+                using var source = new MemoryStream(bytes);
+                MediaDecoder.WriteMonoPcmHeader(source, samples, hz);
+                raw.Position = 2 * first;
+                await raw.ReadExactlyAsync(bytes.AsMemory(44), cancellationToken).ConfigureAwait(false);
+                source.Position = 0;
+                artifact = await context.Workspace.ImportMediaAsync(context.SessionId, Path.ChangeExtension(fileName, ".wav"),
+                    "audio/wav", source, cancellationToken).ConfigureAwait(false);
+            }
+            else if (start is null && end is null)
+            {
+                await using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                artifact = await context.Workspace.ImportMediaAsync(context.SessionId, fileName, mimeType, source, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                var clip = await ReadAudioSegmentAsync(path, mimeType, start ?? 0, end, cancellationToken).ConfigureAwait(false);
+                using var source = new MemoryStream(clip, writable: false);
+                artifact = await context.Workspace.ImportMediaAsync(context.SessionId, Path.ChangeExtension(fileName, ".wav"),
+                    "audio/wav", source, cancellationToken).ConfigureAwait(false);
+            }
+            return new ToolExecutionResult([new ToolResultMedia(artifact.Uri, artifact.MimeType, artifact.FileName, artifact.MediaInfo)]);
+        }
+        catch (InvalidDataException ex)
+        {
+            return ToolExecutionResult.Text(ex.Message, isError: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return ToolExecutionResult.Text("Unable to read or decode the media file.", isError: true);
+        }
+    }
+
+    private static double? Seconds(JsonElement input, string name)
+    {
+        if (!input.TryGetProperty(name, out var value))
+            return null;
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out var seconds)
+            || !double.IsFinite(seconds) || seconds < 0)
+            throw new InvalidDataException($"{name} must be a finite, non-negative number.");
+        return seconds;
+    }
+
+    private static async Task<byte[]> ReadAudioSegmentAsync(
+        string path, string mimeType, double start, double? end, CancellationToken cancellationToken)
+    {
+        if (mimeType != "video/webm" && !mimeType.StartsWith("audio/", StringComparison.Ordinal))
+            throw new InvalidDataException("start_seconds and end_seconds are for audio files only.");
+        if (end <= start)
+            throw new InvalidDataException("end_seconds must be greater than start_seconds.");
+        if (!MediaDecoder.IsAvailable)
+            throw new InvalidDataException("Reading an audio segment requires an available media decoder.");
+        var (type, info) = await MediaFile.InspectAsync(path, mimeType, cancellationToken, forAudioSlice: true).ConfigureAwait(false);
+        if (!type.StartsWith("audio/", StringComparison.Ordinal))
+            throw new InvalidDataException("start_seconds and end_seconds are for audio files only.");
+        var stop = end ?? info.DurationSeconds;
+        if (stop <= start || info.DurationSeconds > 0 && stop > info.DurationSeconds)
+            throw new InvalidDataException("The requested range is outside the audio file. Specify a valid start_seconds and end_seconds.");
+        if (stop - start > MediaFormats.MaxAudioSeconds)
+            throw new InvalidDataException("Audio segments must be at most 20 minutes long.");
+        return await MediaDecoder.ExtractAudioAsync(path, start, stop, cancellationToken).ConfigureAwait(false);
+    }
 
     private const int ReadImageMaxInputBytes = 20 * 1024 * 1024;
     // Original bytes pass through untouched within these caps; they sit at or below the

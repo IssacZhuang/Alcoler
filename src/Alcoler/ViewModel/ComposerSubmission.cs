@@ -18,7 +18,7 @@ internal static class ComposerSubmission
         // Runs after IsSending turns on and before the submit window opens.
         public Action? BeginSending { get; init; }
 
-        public required Func<TState, string, IReadOnlyList<InputImageBlock>, Task<SendTextCommand>> BuildCommandAsync { get; init; }
+        public required Func<TState, string, IReadOnlyList<InputImageBlock>, IReadOnlyList<InputMediaAttachment>?, Task<SendTextCommand>> BuildCommandAsync { get; init; }
 
         public required Func<SendTextCommand, Task<CommandAck>> SubmitCommandAsync { get; init; }
 
@@ -71,13 +71,17 @@ internal static class ComposerSubmission
         try
         {
             var images = composer.SnapshotImages();
-            var send = await request.BuildCommandAsync(state, text, images);
+            var media = composer.MediaAttachments.ToArray();
+            var inputs = media.Length == 0 ? null : media.Select(item => item.Snapshot()).ToArray();
+            var send = await request.BuildCommandAsync(state, text, images, inputs);
             var ack = await request.SubmitCommandAsync(send);
             if (ack.Accepted)
             {
                 request.OnAccepted?.Invoke(state);
                 composer.RecordSent(text);
                 composer.ClearIfSendable(text, images);
+                foreach (var attachment in media)
+                    composer.RemoveAttachment(attachment);
             }
             else
             {

@@ -142,6 +142,29 @@ public class ComposerAndInteractionSmokeTests
         "test reason");
 
     [AvaloniaFact]
+    public async Task Composer_AttachButtonDropTargetAndMediaChip_AreAvailableAndRemovable()
+    {
+        using var harness = Show<ComposerView>();
+        var composer = harness.ViewModel.Composer;
+        var media = await ComposerMediaAttachment.FromStreamAsync(new MemoryStream([1, 2, 3]), "audio/mpeg", "voice.mp3");
+        composer.AddAttachments([], [media]);
+        await PumpAsync();
+        harness.Window.UpdateLayout();
+        Assert.True(DragDrop.GetAllowDrop(harness.View));
+        Assert.True(FindNamed<Button>(harness.View, "AttachButton").IsVisible);
+        Assert.Contains(harness.View.GetVisualDescendants(), child => child is TextBlock { Text: "voice.mp3" });
+        Assert.False(FindNamed<Button>(harness.View, "SendButton").IsEnabled);
+        Assert.Contains(harness.View.GetVisualDescendants(), child => child is TextBlock text && text.Text == composer.MediaWarning);
+        harness.ViewModel.ConfigureModel(new ModelChoice("openai-responses", "test", "Test", new ModelProperties(SupportsAudio: true)));
+        Assert.True(FindNamed<Button>(harness.View, "SendButton").IsEnabled);
+        var remove = harness.View.GetVisualDescendants().OfType<Button>().Single(button =>
+            ReferenceEquals(button.DataContext, media) && button.Classes.Contains("toolbarAction"));
+        remove.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.False(composer.HasAttachments);
+        Assert.False(File.Exists(media.PayloadPath));
+    }
+
+    [AvaloniaFact]
     public async Task Composer_SendButton_SubmitsTextAndClearsDraft()
     {
         using var harness = Show<ComposerView>();

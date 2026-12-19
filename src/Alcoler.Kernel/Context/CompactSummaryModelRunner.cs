@@ -55,6 +55,7 @@ public static class CompactSummaryModelRunner
     public static ModelRequest ProjectMediaForRetry(ModelRequest request)
     {
         var changed = false;
+        var video = new ContextBuilder.VideoReplay();
         var messages = request.Messages.Select(message =>
         {
             var changedMessage = false;
@@ -65,19 +66,22 @@ public static class CompactSummaryModelRunner
                     case InputImageBlock:
                         changedMessage = true;
                         return (ModelContentBlock)new InputTextBlock("[image]");
-                    case InputToolResultBlock { Images.Count: > 0 } result:
+                    case InputAudioBlock or InputVideoReferenceBlock:
                         changedMessage = true;
-                        var placeholders = string.Join("\n\n", result.Images.Select(_ => "[image]"));
-                        return result with
-                        {
-                            Content = result.Content.Length > 0 ? result.Content + "\n\n" + placeholders : placeholders,
-                            Images = null,
-                        };
+                        return new InputTextBlock(block is InputAudioBlock ? "[audio]" : "[video]");
+                    case InputToolResultBlock result when result.Images is { Count: > 0 } || result.Audio is { Count: > 0 } || result.VideoOutput is not null:
+                        changedMessage = true;
+                        var placeholders = new List<string>();
+                        if (result.Content.Length > 0) placeholders.Add(result.Content);
+                        if (result.Images is not null) placeholders.AddRange(result.Images.Select(_ => "[image]"));
+                        if (result.Audio is not null) placeholders.AddRange(result.Audio.Select(_ => "[audio]"));
+                        if (result.VideoOutput is not null) placeholders.Add("[video segment]");
+                        return result with { Content = string.Join("\n\n", placeholders), Images = null, Audio = null, VideoOutput = null };
                     default:
                         return block;
                 }
             }).ToList();
-            if (!changedMessage)
+            if (!video.Apply(content) && !changedMessage)
                 return message;
             changed = true;
             return message with { Content = content };
@@ -88,10 +92,12 @@ public static class CompactSummaryModelRunner
     public static bool IsMediaSizeFailure(ModelFailure failure)
     {
         var code = failure.ProviderCode?.Trim().ToLowerInvariant();
-        if (code is "media_too_large" or "media_payload_too_large" or "image_too_large" or "document_too_large")
+        if (code is "media_too_large" or "media_payload_too_large" or "image_too_large" or "document_too_large"
+            or "audio_too_large" or "video_too_large")
             return true;
         var message = failure.Message.ToLowerInvariant();
-        return (message.Contains("media") || message.Contains("image") || message.Contains("document"))
+        return (message.Contains("media") || message.Contains("image") || message.Contains("document")
+                || message.Contains("audio") || message.Contains("video"))
             && (message.Contains("too large") || message.Contains("exceed"));
     }
 

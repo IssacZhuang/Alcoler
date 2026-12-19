@@ -3,7 +3,8 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { Composer } from '../../../src/Alcoler.Remote/wwwroot/composer.js';
 
 class Element {
-  constructor() {
+  constructor(tagName = 'div') {
+    this.tagName = tagName;
     this.children = [];
     this.listeners = new Map();
     this.attributes = new Map();
@@ -17,6 +18,14 @@ class Element {
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return (this.text || '') + this.children.map(child => child.textContent).join(''); }
   appendChild(child) { this.children.push(child); }
+  append(...children) { this.children.push(...children); }
+  querySelectorAll(selector) {
+    return this.children.flatMap(child => child.children).filter(node =>
+      selector === '.attach-remove' ? node.className === 'attach-remove' : selector.split(',').includes(node.tagName));
+  }
+  pause() { this.paused = true; }
+  load() { this.loaded = true; }
+  removeAttribute(name) { delete this[name]; }
   addEventListener(name, listener) { this.listeners.set(name, listener); }
   removeEventListener(name) { this.listeners.delete(name); }
   setAttribute(name, value) { this.attributes.set(name, value); }
@@ -26,7 +35,7 @@ class Element {
 }
 
 const originalDocument = globalThis.document;
-beforeEach(() => { globalThis.document = { createElement: () => new Element() }; });
+beforeEach(() => { globalThis.document = { createElement: tag => new Element(tag) }; });
 afterEach(() => {
   if (originalDocument === undefined) delete globalThis.document;
   else globalThis.document = originalDocument;
@@ -34,7 +43,7 @@ afterEach(() => {
 
 function createComposer(options = {}) {
   const elements = new Map([
-    '.composer-input', '.composer-send', '.composer-attach', '.composer-file',
+    '.composer-input', '.composer-send', '.composer-attach', '.composer-file', '.attach-row', '.attach-error', '.attach-upload',
     '.mode-select', '.model-select', '.model-picker', '.model-label',
     '.model-chevron', '.effort-select', '.effort-picker', '.effort-label', '.effort-icon', '.effort-chevron',
   ].map(selector => [selector, new Element()]));
@@ -245,6 +254,109 @@ test('file selection processes every chosen local image and resets the picker fo
   await input.listeners.get('change')();
   assert.deepEqual(added, files);
   assert.equal(input.value, '');
+  composer.dispose();
+});
+
+test('model capabilities gate audio and video without dropping files on model changes', async () => {
+  const sends = [];
+  const { composer, elements } = createComposer({ onSend: (...args) => sends.push(args) });
+  const data = catalog();
+  data.models[0].supportsAudio = true;
+  data.models[1].supportsVideo = true;
+  composer.setModels(data);
+  const input = elements.get('.composer-file');
+  assert.match(input.accept, /\.wav/);
+  assert.doesNotMatch(input.accept, /\.mov/);
+  const sound = new File(['talk'], 'talk.webm', { type: 'audio/webm; codecs=opus' });
+  await composer.addFile(sound);
+  assert.equal(composer.canSend(), true);
+  composer.emitSend();
+  assert.equal(sends[0][0], '');
+  assert.equal(sends[0][1][0].mimeType, 'audio/webm');
+  assert.equal(sends[0][1][0].blob, sound);
+  assert.equal(sends[0][1][0].base64Data, undefined);
+  elements.get('.model-select').change('1');
+  assert.match(input.accept, /\.mov/);
+  assert.doesNotMatch(input.accept, /\.wav/);
+  assert.equal(composer.canSend(), false);
+  assert.equal(elements.get('.composer-send').disabled, true);
+  assert.match(elements.get('.attach-error').textContent, /supports audio/);
+  assert.equal(composer.getImages()[0].blob, sound);
+  elements.get('.model-select').change('0');
+  assert.equal(composer.canSend(), true);
+  elements.get('.model-select').change('2');
+  assert.equal(input.accept, 'image/*');
+  composer.clear();
+  elements.get('.model-select').change('0');
+  await composer.addFile(new File(['audio'], 'audio-only.webm', { type: 'video/webm' }));
+  assert.equal(composer.canSend(), true);
+  composer.dispose();
+});
+
+test('media previews use local object URLs and release players and URLs on remove, clear, transfer and dispose', async t => {
+  let serial = 0;
+  const revoked = [];
+  t.mock.method(URL, 'createObjectURL', () => `blob:preview-${++serial}`);
+  t.mock.method(URL, 'revokeObjectURL', url => revoked.push(url));
+  const { composer, elements } = createComposer();
+  const data = catalog();
+  Object.assign(data.models[0], { supportsVideo: true, supportsAudio: true });
+  composer.setModels(data);
+  await composer.addFile(new File(['film'], 'clip.mp4', { type: '' }));
+  const row = elements.get('.attach-row');
+  const [label, video, remove] = row.children[0].children;
+  assert.equal(label.textContent, 'clip.mp4');
+  assert.equal(video.tagName, 'video');
+  assert.equal(video.controls, true);
+  assert.equal(video.playsInline, true);
+  assert.equal(video.src, 'blob:preview-1');
+  composer.setDisabled(true);
+  remove.click();
+  assert.equal(composer.getImages().length, 1);
+  composer.setDisabled(false);
+  remove.click();
+  assert.equal(video.paused, true);
+  assert.equal(video.src, undefined);
+  assert.equal(row.hidden, true);
+  await composer.addFile(new File(['sound'], 'talk.wav', { type: 'audio/x-wav' }));
+  assert.equal(row.children[0].children[1].tagName, 'audio');
+  const taken = composer.takeImages();
+  assert.equal(taken[0].mimeType, 'audio/wav');
+  assert.deepEqual(revoked, ['blob:preview-1']);
+  composer.setImages(taken);
+  composer.clear();
+  composer.setImages([{ ...taken[0], previewUrl: null }]);
+  const restored = row.children[0].children[1];
+  assert.equal(restored.src, 'blob:preview-3');
+  composer.dispose();
+  assert.equal(restored.paused, true);
+  assert.deepEqual(revoked, ['blob:preview-1', 'blob:preview-2', 'blob:preview-3']);
+});
+
+test('unsupported, empty, mismatched and oversized media are rejected before creating a preview', async t => {
+  const { composer, elements } = createComposer();
+  const data = catalog();
+  Object.assign(data.models[0], { supportsVideo: true, supportsAudio: true });
+  composer.setModels(data);
+  const mib = 1024 * 1024;
+  const urls = t.mock.method(URL, 'createObjectURL', () => 'blob:test');
+  for (const [name, type, size] of [['x.flac', 'audio/flac', 1], ['x.mp3', 'video/mp4', 1], ['x.wav', 'audio/wav', 0],
+    ['big.wav', 'audio/wav', 100 * mib + 1], ['big.mkv', '', 512 * mib + 1], ['../unsafe.mp4', 'video/mp4', 1]]) {
+    await composer.addFile({ name, type, size });
+    assert.equal(composer.hasContent(), false);
+    assert.equal(elements.get('.attach-error').hidden, false);
+  }
+  assert.equal(urls.mock.callCount(), 0);
+  await composer.addFile({ name: 'audio.m4a', type: 'audio/mp4', size: 100 * mib });
+  await composer.addFile({ name: 'clip.m4v', type: 'video/x-m4v', size: 412 * mib });
+  assert.equal(composer.getImages().length, 2);
+  await composer.addFile({ name: 'clip.avi', type: 'video/avi', size: 1 });
+  assert.equal(composer.getImages().length, 2);
+  assert.match(elements.get('.attach-error').textContent, /512 MiB in total/);
+  composer.clear();
+  for (let i = 0; i < 9; i++) await composer.addFile({ name: 'x.ogg', type: 'application/ogg', size: 1 });
+  assert.equal(composer.getImages().length, 8);
+  assert.match(elements.get('.attach-error').textContent, /8 files/);
   composer.dispose();
 });
 

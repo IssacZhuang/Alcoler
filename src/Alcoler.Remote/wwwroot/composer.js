@@ -5,6 +5,57 @@ const MAX_IMAGE_EDGE = 1568;
 const JPEG_QUALITY = 0.85;
 const MAX_TEXTAREA_HEIGHT = 160;
 const MODES = ['build', 'edit', 'yolo'];
+const MIB = 1024 * 1024;
+const MAX_ATTACHMENTS = 8;
+const MEDIA_TYPES = {
+  wav: ['audio/wav', 'audio/wave', 'audio/x-wav', 'audio/vnd.wave'],
+  mp3: ['audio/mpeg', 'audio/mp3', 'audio/x-mp3', 'audio/mpeg3', 'audio/x-mpeg'],
+  m4a: ['audio/mp4', 'audio/m4a', 'audio/x-m4a'],
+  ogg: ['audio/ogg', 'audio/x-ogg', 'application/ogg'],
+  webm: ['video/webm', 'audio/webm'],
+  mp4: ['video/mp4', 'video/m4v', 'video/x-m4v'],
+  mov: ['video/quicktime', 'video/mov', 'video/x-quicktime'],
+  mkv: ['video/x-matroska', 'video/matroska', 'video/mkv', 'video/x-mkv'],
+  avi: ['video/x-msvideo', 'video/avi', 'video/x-avi', 'video/msvideo'],
+  m4v: ['video/mp4', 'video/m4v', 'video/x-m4v'],
+};
+
+function mediaAttachment(fileName, type, blob) {
+  const mime = String(type || '').split(';', 1)[0].trim().toLowerCase();
+  if (!fileName) {
+    const extension = Object.keys(MEDIA_TYPES).find(key => MEDIA_TYPES[key].includes(mime));
+    if (extension) fileName = `attachment.${extension}`;
+  }
+  const dot = fileName?.lastIndexOf('.') ?? -1;
+  const extension = dot > 0 ? fileName.slice(dot + 1).toLowerCase() : '';
+  const formats = Object.hasOwn(MEDIA_TYPES, extension) && MEDIA_TYPES[extension];
+  if (!formats || (mime && mime !== 'application/octet-stream' && !formats.includes(mime)))
+    throw new Error('Choose a supported audio or video file with a matching extension.');
+  if (fileName.length > 255 || /[\x00-\x1f\x7f-\x9f/\\:<>"|?*]/.test(fileName) || !/[^. ]/.test(fileName.slice(0, dot))
+      || /^(?:con|prn|aux|nul|com\d|lpt\d)\s*\./i.test(fileName))
+    throw new Error('Rename the attachment to a valid file name.');
+  const mimeType = mime === 'audio/webm' ? mime : formats[0];
+  if (!blob.size) throw new Error('Cannot attach an empty file.');
+  const limit = mimeType.startsWith('audio/') ? 100 : 512;
+  if (blob.size > limit * MIB) throw new Error(`This file exceeds the ${limit} MiB ${mimeType.split('/')[0]} limit.`);
+  return { mimeType, fileName, blob };
+}
+
+export async function restoreAttachment(part, blob) {
+  const mimeType = part.mimeType || blob.type || 'image/jpeg';
+  if (!mimeType.toLowerCase().startsWith('image/')) return mediaAttachment(part.fileName, mimeType, blob);
+  return { mimeType, base64Data: await blobToBase64(blob) };
+}
+
+function attachmentBytes(item) {
+  if (item.blob) return item.blob.size;
+  const data = item.base64Data || '';
+  return data.length / 4 * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+}
+
+function supports(model, kind) {
+  return kind === 'audio' ? model?.supportsAudio === true : model?.supportsVideo === true;
+}
 
 export class Composer {
   constructor(root, options = {}) {
@@ -16,6 +67,10 @@ export class Composer {
     this.attachBtn = root.querySelector('.composer-attach');
     this.fileInput = root.querySelector('.composer-file');
     this.attachRow = root.querySelector('.attach-row');
+    this.attachError = root.querySelector('.attach-error');
+    this.uploadStatus = root.querySelector('.attach-upload');
+    this.fileError = '';
+    this.fileGeneration = 0;
     this.modeSelect = root.querySelector('.mode-select');
     this.modeIcon = root.querySelector('.mode-icon');
     this.planBadge = root.querySelector('.plan-badge');
@@ -77,7 +132,12 @@ export class Composer {
       if (!this.fileInput) return;
       const files = [...this.fileInput.files];
       this.fileInput.value = '';
-      for (const file of files) await this.addFile(file);
+      const generation = this.fileGeneration;
+      this.fileError = '';
+      for (const file of files) {
+        if (generation !== this.fileGeneration || this.disposed) break;
+        await this.addFile(file);
+      }
     };
     this._onModeChange = () => {
       if (!this.modeSelect) return;
@@ -154,6 +214,8 @@ export class Composer {
     this.slash.setEnabled(this.ready && !this.disabled);
     if (this.input) this.input.disabled = this.disabled;
     if (this.attachBtn) this.attachBtn.disabled = this.disabled;
+    for (const remove of this.attachRow?.querySelectorAll?.('.attach-remove') || []) remove.disabled = this.disabled;
+    if (!this.disabled && this.uploadStatus) this.uploadStatus.hidden = true;
     if (this.modeSelect) this.modeSelect.disabled = this.disabled;
     if (this.sendBtn) this.sendBtn.disabled = this.disabled || !this.ready;
     this.update();
@@ -172,6 +234,10 @@ export class Composer {
     this.images = [];
     for (const image of Array.isArray(images) ? images : []) {
       if (!image) continue;
+      if (image.blob) {
+        this.images.push({ ...image, previewUrl: image.previewUrl || URL.createObjectURL(image.blob) });
+        continue;
+      }
       const mimeType = image.mimeType || 'image/jpeg';
       const base64Data = String(image.base64Data || '');
       let previewUrl = image.previewUrl || '';
@@ -289,7 +355,44 @@ export class Composer {
         ? `Reasoning effort: ${this.modelSelection.options.reasoningLevel}` : 'Reasoning effort';
       this.effortPicker.classList.toggle('is-static', (model?.reasoningLevels.length || 0) < 2);
     }
+    this.updateFilePicker(model);
     this.update();
+  }
+
+  updateFilePicker(model) {
+    this.selectedModel = model;
+    this.fileError = '';
+    const kinds = ['audio', 'video'].filter(kind => supports(model, kind));
+    const accept = new Set(['image/*']);
+    for (const [ext, types] of Object.entries(MEDIA_TYPES)) {
+      for (const type of ext === 'webm' ? types : [types[0]]) {
+        if (!kinds.includes(type.split('/')[0])) continue;
+        accept.add(`.${ext}`);
+        accept.add(type);
+      }
+    }
+    if (this.fileInput) this.fileInput.accept = [...accept].join(',');
+    if (this.attachBtn) {
+      const label = `Attach ${['images', ...kinds].join(', ')}`;
+      this.attachBtn.title = label;
+      this.attachBtn.setAttribute('aria-label', label);
+      this.attachBtn.innerHTML = icon(kinds.length ? 'paperclip' : 'image');
+    }
+  }
+
+  attachmentProblem(items = this.images) {
+    if (items.length > MAX_ATTACHMENTS) return `Attach up to ${MAX_ATTACHMENTS} files per message.`;
+    let total = 0;
+    for (const item of items) {
+      total += attachmentBytes(item);
+      if (item.blob) {
+        const kind = item.mimeType.split('/')[0];
+        // Browsers also label audio-only WebM files as video; the kernel probes the actual tracks.
+        if (item.mimeType === 'video/webm' && supports(this.selectedModel, 'audio')) continue;
+        if (!supports(this.selectedModel, kind)) return `Choose a model that supports ${kind} or remove the ${kind} attachment.`;
+      }
+    }
+    return total > 512 * MIB ? 'Attachments cannot exceed 512 MiB in total.' : '';
   }
 
   getModelSelection() {
@@ -312,11 +415,13 @@ export class Composer {
   }
 
   getImages() {
-    return this.images.map(image => ({
-      mimeType: image.mimeType,
-      base64Data: image.base64Data,
-      previewUrl: image.previewUrl,
-    }));
+    return this.images.map(image => ({ ...image }));
+  }
+
+  showTransfer(message = 'Uploading attachments...') {
+    if (!this.uploadStatus) return;
+    this.uploadStatus.textContent = message;
+    this.uploadStatus.hidden = false;
   }
 
   clear() {
@@ -340,6 +445,12 @@ export class Composer {
     if (this.modelPicker) this.modelPicker.classList.toggle('is-disabled', selectionDisabled);
     if (this.effortSelect) this.effortSelect.disabled = selectionDisabled || this.effortSelect.hidden;
     if (this.effortPicker) this.effortPicker.classList.toggle('is-disabled', selectionDisabled);
+    const problem = this.attachmentProblem();
+    if (this.attachError) {
+      const error = problem || this.fileError;
+      if (this.attachError.textContent !== error) this.attachError.textContent = error;
+      this.attachError.hidden = !error;
+    }
     if (!this.sendBtn) return;
     const busy = this.isBusy();
     const hasContent = this.hasContent();
@@ -356,7 +467,7 @@ export class Composer {
     let disabled = this.disabled || !this.ready;
     if (!disabled && wantsStop) disabled = !canStop;
     else if (!disabled && !showStop) disabled = !hasContent;
-    this.sendBtn.disabled = disabled || this.pendingFiles > 0;
+    this.sendBtn.disabled = disabled || this.pendingFiles > 0 || !!problem;
     if (this.opts.onChange) this.opts.onChange();
   }
 
@@ -376,6 +487,7 @@ export class Composer {
     if (this.modeSelect) this.modeSelect.removeEventListener('change', this._onModeChange);
     if (this.modelSelect) this.modelSelect.removeEventListener('change', this._onModelChange);
     if (this.effortSelect) this.effortSelect.removeEventListener('change', this._onEffortChange);
+    this.pausePreviews(true);
     this.revokeImages();
     this.images = [];
   }
@@ -389,18 +501,13 @@ export class Composer {
   }
 
   canSend() {
-    return this.ready && !this.disabled && this.pendingFiles === 0 && this.hasContent();
+    return this.ready && !this.disabled && this.pendingFiles === 0 && this.hasContent() && !this.attachmentProblem();
   }
 
   emitSend() {
     if (!this.canSend()) return;
     const text = this.input ? this.input.value.trim() : '';
-    const images = this.getImages().map(image => ({
-      mimeType: image.mimeType,
-      base64Data: image.base64Data,
-      previewUrl: image.previewUrl,
-    }));
-    if (this.opts.onSend) this.opts.onSend(text, images, this.getModelSelection());
+    this.opts.onSend?.(text, this.getImages(), this.getModelSelection());
   }
 
   autosize() {
@@ -416,30 +523,59 @@ export class Composer {
     }
   }
 
+  pausePreviews(release = false) {
+    for (const player of this.attachRow?.querySelectorAll?.('audio,video') || []) {
+      player.pause();
+      if (release) {
+        player.removeAttribute('src');
+        player.load();
+      }
+    }
+  }
+
   renderAttachRow() {
     if (!this.attachRow) return;
+    this.pausePreviews(true);
     this.attachRow.textContent = '';
     this.attachRow.hidden = this.images.length === 0;
-    this.images.forEach(image => {
+    for (const item of this.images) {
       const thumb = document.createElement('div');
       thumb.className = 'attach-thumb';
-      const img = new Image();
-      img.alt = '';
-      img.src = image.previewUrl;
+      if (item.blob) {
+        thumb.className += ' attach-media';
+        const label = document.createElement('span');
+        label.className = 'attach-name';
+        label.title = label.textContent = item.fileName;
+        const player = document.createElement(item.mimeType.startsWith('audio/') ? 'audio' : 'video');
+        player.controls = true;
+        player.playsInline = true;
+        player.preload = 'metadata';
+        player.setAttribute('aria-label', `Preview ${item.fileName}`);
+        player.addEventListener('error', () => { label.textContent = `Preview unavailable: ${item.fileName}`; });
+        player.src = item.previewUrl;
+        thumb.append(label, player);
+      } else {
+        const img = new Image();
+        img.alt = '';
+        img.src = item.previewUrl;
+        thumb.appendChild(img);
+      }
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'attach-remove';
-      remove.setAttribute('aria-label', 'Remove attachment');
+      remove.disabled = this.disabled;
+      remove.setAttribute('aria-label', `Remove ${item.fileName || 'attachment'}`);
       remove.innerHTML = icon('close');
-      remove.addEventListener('click', () => this.removeImage(image));
-      thumb.append(img, remove);
+      remove.addEventListener('click', () => this.removeImage(item));
+      thumb.appendChild(remove);
       this.attachRow.appendChild(thumb);
-    });
+    }
   }
 
   removeImage(image) {
     const index = this.images.indexOf(image);
-    if (index < 0) return;
+    if (this.disabled || index < 0) return;
+    this.fileError = '';
     this.images.splice(index, 1);
     revokeUrl(image.previewUrl);
     this.renderAttachRow();
@@ -447,28 +583,39 @@ export class Composer {
   }
 
   revokeImages() {
+    this.fileGeneration++;
+    this.pendingFiles = 0;
+    this.fileError = '';
     for (const image of this.images) revokeUrl(image.previewUrl);
   }
 
   async addFile(file) {
-    if (this.disabled || !file || !String(file.type || '').startsWith('image/')) return;
+    if (this.disabled || this.disposed || !file) return;
+    const generation = this.fileGeneration;
     this.pendingFiles++;
     this.update();
     try {
-      const blob = await downscaleImage(file);
-      const base64Data = await blobToBase64(blob);
-      if (this.disposed) return;
-      this.images.push({
-        mimeType: 'image/jpeg',
-        base64Data,
-        previewUrl: URL.createObjectURL(blob),
-      });
+      if (this.images.length >= MAX_ATTACHMENTS) throw new Error(`Attach up to ${MAX_ATTACHMENTS} files per message.`);
+      let item, preview;
+      if (String(file.type).startsWith('image/')) {
+        preview = await downscaleImage(file);
+        item = { mimeType: 'image/jpeg', base64Data: await blobToBase64(preview) };
+      } else {
+        item = mediaAttachment(file.name, file.type, file);
+        preview = file;
+      }
+      if (this.disposed || generation !== this.fileGeneration) return;
+      const error = this.attachmentProblem([...this.images, item]);
+      if (error) throw new Error(error);
+      this.images.push({ ...item, previewUrl: URL.createObjectURL(preview) });
       this.renderAttachRow();
-      this.update();
-    } catch { /* unreadable image: skip it */ }
-    finally {
-      this.pendingFiles--;
-      this.update();
+    } catch (error) {
+      if (generation === this.fileGeneration) this.fileError = error?.message || 'Cannot read this attachment.';
+    } finally {
+      if (generation === this.fileGeneration) {
+        this.pendingFiles--;
+        this.update();
+      }
     }
   }
 }

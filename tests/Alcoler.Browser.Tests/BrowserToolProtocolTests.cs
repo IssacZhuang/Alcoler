@@ -2,6 +2,7 @@ using System.Text.Json;
 using Alcoler.Contracts.Browser;
 using Alcoler.Contracts.Conversation;
 using Alcoler.Contracts.Identifiers;
+using Alcoler.Contracts.Models;
 using Alcoler.Contracts.Tools;
 using Xunit;
 using Assert = Xunit.Assert;
@@ -58,6 +59,9 @@ public sealed class BrowserToolProtocolTests
         """{"action":"visibility","visible":false}""",
         """{"action":"finalize","keep":["tab-1","tab-2"]}""",
         """{"action":"record_start","maxDurationMs":90000,"fps":30}""",
+        """{"action":"record_start","audio":true,"audioOnly":false,"tabId":"tab-1"}""",
+        """{"action":"record_start","audioOnly":true}""",
+        """{"action":"record_start","audio":false}""",
         """{"action":"record_status"}""",
         """{"action":"record_cancel"}""",
         """{"action":"navigate","url":"about:blank","waitUntil":"commit","timeoutMs":60000}""",
@@ -188,6 +192,11 @@ public sealed class BrowserToolProtocolTests
         """{"action":"record_start","maxDurationMs":90001}""",
         """{"action":"record_start","maxDurationMs":99}""",
         """{"action":"record_start","fps":31}""",
+        """{"action":"record_start","audio":"true"}""",
+        """{"action":"record_start","audioOnly":1}""",
+        """{"action":"record_start","audio":null}""",
+        """{"action":"record_status","audio":true}""",
+        """{"action":"record_cancel","audioOnly":true}""",
         """{"action":"screenshot","clip":{"x":-1,"y":0,"width":100,"height":100}}""",
         """{"action":"screenshot","clip":{"x":0,"y":0,"width":0,"height":100}}""",
         """{"action":"screenshot","clip":{"x":0,"y":0,"width":8193,"height":100}}""",
@@ -307,6 +316,24 @@ public sealed class BrowserToolProtocolTests
     }
 
     [Fact]
+    public void OnlyRecordingStartOffersOptInPageAudio()
+    {
+        foreach (var branch in _tool.Contract.InputSchema.GetProperty("oneOf").EnumerateArray())
+        {
+            var fields = branch.GetProperty("properties");
+            var recording = fields.GetProperty("action").GetProperty("const").GetString() == "record_start";
+            foreach (var name in new[] { "audio", "audioOnly" })
+            {
+                Assert.Equal(recording, fields.TryGetProperty(name, out var field));
+                if (recording) Assert.Equal("boolean", field.GetProperty("type").GetString());
+            }
+        }
+        Assert.Contains("silent video", _tool.Contract.Description);
+        Assert.Contains("audioOnly", _tool.Contract.Description);
+        Assert.Contains("never microphone or system audio", _tool.Contract.Description);
+    }
+
+    [Fact]
     public void Policy_NeverMarksCheckboxOrEvaluationWritesAsReadOnly()
     {
         Assert.False(_tool.Metadata.ReadOnly);
@@ -384,6 +411,7 @@ public sealed class BrowserToolProtocolTests
     [Theory]
     [InlineData("download_media", "video/mp4", "clip.mp4")]
     [InlineData("record_status", "video/webm", "recording.webm")]
+    [InlineData("record_status", "audio/webm", "recording.webm")]
     public async Task MediaResults_AreSavedAsWorkspaceArtifacts(string action, string mime, string name)
     {
         byte[] bytes = [1, 2, 3, 4];
@@ -396,6 +424,76 @@ public sealed class BrowserToolProtocolTests
         Assert.Equal(bytes, saved.Data);
         Assert.IsType<ToolResultText>(result.Content[0]);
         Assert.Equal(mime, Assert.IsType<ToolResultMedia>(result.Content[1]).MimeType);
+    }
+
+    [Theory]
+    [InlineData("audio/mp4", "sound.mp4", "audio/mp4", "sound.m4a")]
+    [InlineData("audio/x-m4a", null, "audio/mp4", "browser-download.m4a")]
+    [InlineData("audio/x-wav", "sample.bin", "audio/wav", "sample.wav")]
+    [InlineData("video/webm;codecs=vp9,opus", "movie", "video/webm", "movie.webm")]
+    [InlineData("video/mp4", "movie.m4v", "video/mp4", "movie.m4v")]
+    public async Task DownloadedMedia_ImportsSupportedTypesWithMatchingNameAndMetadata(string declaration,
+        string? name, string expectedMime, string expectedName)
+    {
+        byte[] bytes = [1, 2, 3, 4];
+        var audio = expectedMime.StartsWith("audio/", StringComparison.Ordinal);
+        _workspace.ImportInfo = new MediaInfo(1.25, audio ? 0 : 320, audio ? 0 : 240, audio ? 0 : 30, true) { ByteLength = bytes.Length };
+        _controller.ResultFactory = _ => new(true, Media: bytes, MediaType: declaration, MediaFileName: name);
+        using var cancel = new CancellationTokenSource();
+        var result = await Execute(Input("""{"action":"download_media","url":"https://example.com/media"}"""), cancel.Token);
+        Assert.False(result.IsError);
+        var item = Assert.IsType<ToolResultMedia>(result.Content[1]);
+        Assert.Equal(expectedMime, item.MimeType);
+        Assert.Equal(expectedName, item.FileName);
+        Assert.Equal(_workspace.ImportInfo, item.MediaInfo);
+        Assert.Equal(1, _workspace.ImportCount);
+        Assert.Equal(cancel.Token, _workspace.LastSaveCancellationToken);
+        Assert.Equal(bytes, Assert.Single(_workspace.SavedArtifacts).Data);
+    }
+
+    [Theory]
+    [InlineData("audio/webm", 0, 0.9)]
+    [InlineData("audio/webm", 0.88, 0.88)]
+    [InlineData("video/webm", 0.85, 0.85)]
+    public async Task RecordingMetadata_PreservesProbeOrUsesKnownAudioTimingWithoutDecoder(string mime, double duration, double expected)
+    {
+        _workspace.ImportInfo = new MediaInfo(duration, 0, 0, 0, true) { ByteLength = 4 };
+        _controller.ResultFactory = _ => new(true, Media: [1, 2, 3, 4], MediaType: mime,
+            StructuredOutput: """{"state":"completed","elapsedMs":900}""");
+        var result = await Execute(Input("""{"action":"record_status"}"""));
+        var item = Assert.IsType<ToolResultMedia>(result.Content[1]);
+        Assert.Equal(1, _workspace.ImportCount);
+        Assert.Equal(expected, item.MediaInfo!.DurationSeconds);
+        Assert.Equal(4, item.MediaInfo.ByteLength);
+    }
+
+    [Theory]
+    [InlineData("audio/webm", "application/octet-stream", 1)]
+    [InlineData("audio/mpeg", "application/octet-stream", 1)]
+    [InlineData("video/webm", "video/webm", 1)]
+    [InlineData("audio/flac", "audio/flac", 0)]
+    [InlineData("application/octet-stream", "application/octet-stream", 0)]
+    public async Task MediaFallback_PreservesBytesWithoutPromotingRejectedAudio(string mime, string fallback, int attempts)
+    {
+        _workspace.ImportError = new InvalidDataException();
+        byte[] bytes = [1, 2, 3];
+        _controller.ResultFactory = _ => new(true, Media: bytes, MediaType: mime, MediaFileName: "download.bin");
+        var result = await Execute(Input("""{"action":"download_media","url":"https://example.com/media"}"""));
+        Assert.False(result.IsError);
+        Assert.Equal(attempts, _workspace.ImportCount);
+        var item = Assert.IsType<ToolResultMedia>(result.Content[1]);
+        Assert.Equal(fallback, item.MimeType);
+        Assert.Null(item.MediaInfo);
+        Assert.Equal(bytes, Assert.Single(_workspace.SavedArtifacts).Data);
+    }
+
+    [Fact]
+    public async Task CancelledImport_DoesNotSaveAnotherArtifact()
+    {
+        _workspace.ImportError = new OperationCanceledException();
+        _controller.ResultFactory = _ => new(true, Media: [1, 2, 3], MediaType: "audio/webm");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Execute(Input("""{"action":"record_status"}""")).AsTask());
+        Assert.Empty(_workspace.SavedArtifacts);
     }
 
     [Fact]

@@ -5,6 +5,7 @@ using System.Text.Json;
 using Alcoler.Contracts.Conversation;
 using Alcoler.Contracts.Events;
 using Alcoler.Contracts.Identifiers;
+using Alcoler.Contracts.Models;
 using Alcoler.Contracts.Permissions;
 using Alcoler.Contracts.Projections;
 using Alcoler.Contracts.Subagents;
@@ -24,6 +25,32 @@ public sealed class CompactProtocolTests(GatewayHarness harness, ITestOutputHelp
     private const string InputSecret = "HIDDEN_INPUT_PAYLOAD";
     private const string OutputSecret = "HIDDEN_TOOL_LOG";
     private const string ReasoningSecret = "HIDDEN_REASONING";
+
+    [Fact]
+    public async Task CompactSnapshot_RetainsUserAndQueueMediaReferencesWithoutPayloads()
+    {
+        var (session, token) = await harness.NewSessionAsync();
+        FilePart[] attachments =
+        [
+            new FilePart(new PartId("sound"), "alcoler-artifact://session/talk", "audio/webm", "talk.webm"),
+            new FilePart(new PartId("movie"), "alcoler-artifact://session/film", "video/mp4", "film.mp4",
+                MediaInfo: new MediaInfo(2.5, 720, 480, 30, true) { ByteLength = 4096 }),
+        ];
+        var user = User("user") with { Text = "", Images = attachments };
+        var state = State() with { Queue = [new QueuedInput(StrongId.NewCommandId(), "", At, attachments)] };
+        harness.Runtime.SetTranscript(session,
+            [user, Tool("tool"), Assistant("answer", new TextPart(new PartId("text"), "answer"))], state);
+        using var socket = await Connect(session, token);
+        using var frame = JsonDocument.Parse(await ReceiveText(socket));
+        var snapshot = frame.RootElement.GetProperty("snapshot");
+        var summary = snapshot.GetProperty("rows")[0];
+        var images = summary.GetProperty("user").GetProperty("images");
+        Assert.Equal(GatewayHarness.Serialize(attachments), images.GetRawText());
+        Assert.Equal(images.GetRawText(), snapshot.GetProperty("state").GetProperty("queue")[0].GetProperty("images").GetRawText());
+        Assert.Equal(4096, images[1].GetProperty("mediaInfo").GetProperty("byteLength").GetInt64());
+        Assert.DoesNotContain("base64Data", images.GetRawText());
+        socket.Abort();
+    }
 
     [Fact]
     public async Task CompactSnapshot_IsMuchSmaller_AndExpansionDefersFullToolPayloads()

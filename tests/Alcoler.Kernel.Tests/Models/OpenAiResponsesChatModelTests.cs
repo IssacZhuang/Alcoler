@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Alcoler.Adapters.Models;
+using Alcoler.Adapters.Tools;
 using Alcoler.Contracts.Conversation;
 using Alcoler.Contracts.Identifiers;
 using Alcoler.Contracts.Models;
@@ -135,6 +136,7 @@ public class OpenAiResponsesChatModelTests
             [
                 new ToolContract("browser", "Browser", incompatible.RootElement.Clone()),
                 new ToolContract("read_file", "Reads files", compatible.RootElement.Clone()),
+                new ReadTool().Contract,
             ], new ModelCallOptions());
 
         await Collect(model, request);
@@ -142,6 +144,10 @@ public class OpenAiResponsesChatModelTests
         var tools = JsonDocument.Parse(handler.RequestBodies[0]!).RootElement.GetProperty("tools");
         Assert.False(tools[0].GetProperty("strict").GetBoolean());
         Assert.False(tools[1].TryGetProperty("strict", out _));
+        Assert.False(tools[2].GetProperty("strict").GetBoolean());
+        var read = tools[2].GetProperty("parameters");
+        Assert.Equal("file_path", Assert.Single(read.GetProperty("required").EnumerateArray()).GetString());
+        Assert.True(read.GetProperty("properties").TryGetProperty("sample_rate", out _));
         Assert.Equal("go", tools[0].GetProperty("parameters").GetProperty("properties").GetProperty("action").GetProperty("const").GetString());
         Assert.Equal(1, tools[0].GetProperty("parameters").GetProperty("properties").GetProperty("text").GetProperty("minLength").GetInt32());
     }
@@ -168,6 +174,7 @@ public class OpenAiResponsesChatModelTests
     [Theory]
     [InlineData("{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}}", ModelFailureKind.ContextOverflow)]
     [InlineData("{\"type\":\"error\",\"code\":\"invalid_request_error\",\"message\":\"bad body\"}", ModelFailureKind.InvalidRequest)]
+    [InlineData("""{"type":"response.failed","response":{"error":{"code":"subscription_sharing_unsupported_capability"}}}""", ModelFailureKind.InvalidRequest)]
     [InlineData("{\"type\":\"response.created\"}", ModelFailureKind.StreamProtocolError)]
     [InlineData("not-json", ModelFailureKind.StreamProtocolError)]
     public async Task ErrorsAndMissingTerminal_AreFailures(string frame, ModelFailureKind kind)

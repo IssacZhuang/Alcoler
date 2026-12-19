@@ -2782,6 +2782,43 @@ svg {
   width: 56px;
 }
 
+.attach-thumb.attach-media {
+  height: auto;
+  width: min(268px, 100%);
+}
+
+.attach-media audio,
+.attach-media video {
+  display: block;
+  height: 42px;
+  width: 100%;
+}
+
+.attach-media video {
+  height: 112px;
+}
+
+.attach-name {
+  color: var(--secondary);
+  display: block;
+  font-size: 12px;
+  overflow: hidden;
+  padding: 5px 30px 5px 8px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-error,
+.attach-upload {
+  color: var(--error);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.attach-upload {
+  color: var(--secondary);
+}
+
 .attach-thumb img {
   height: 100%;
   object-fit: cover;

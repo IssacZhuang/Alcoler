@@ -38,7 +38,8 @@ public sealed record SendTextCommand(
     SendTextDelivery Delivery = SendTextDelivery.Queue,
     IReadOnlyList<InputImageBlock>? Images = null,
     IReadOnlyList<string>? Workflows = null,
-    bool? PlanEnabled = null) : ConversationCommand(CommandId, SessionId, BaseRevision);
+    bool? PlanEnabled = null,
+    IReadOnlyList<InputMediaAttachment>? Media = null) : ConversationCommand(CommandId, SessionId, BaseRevision);
 
 public sealed record SendQueuedNowCommand(
     CommandId CommandId,

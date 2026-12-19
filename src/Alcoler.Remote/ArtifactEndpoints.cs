@@ -15,7 +15,8 @@ internal static class ArtifactEndpoints
         app.MapGet("/api/artifacts", async (HttpRequest request, HttpContext context, CancellationToken cancellationToken) =>
         {
             var loader = state.Options.ArtifactLoader;
-            if (loader is null)
+            var streamLoader = state.Options.ArtifactStreamLoader;
+            if (loader is null && streamLoader is null)
                 return GatewayJson.Error(501, "not_supported", "artifact_loader");
             var uris = request.Query["uri"];
             var uri = uris.ToString();
@@ -45,14 +46,28 @@ internal static class ArtifactEndpoints
                 context.Response.Headers["X-Content-Type-Options"] = "nosniff";
                 return GatewayJson.Raw(thumbnail.Bytes, thumbnail.MimeType);
             }
-            var bytes = await loader(uri, cancellationToken);
-            if (bytes is null)
-                return GatewayJson.Error(404, "not_found", "artifact");
-            state.Audit.Write("artifact_access", deviceId: GatewayAuthentication.Device(context)?.Id, detail: uri);
             var mime = request.Query["mime"].ToString();
-            if (mime.Length == 0)
+            if (!Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(mime, out _))
                 mime = "application/octet-stream";
-            return GatewayJson.Raw(bytes.Value, mime, enableRanges: true);
+            IResult artifact;
+            if (streamLoader is not null)
+            {
+                var stream = await streamLoader(uri, cancellationToken);
+                if (stream is null)
+                    return GatewayJson.Error(404, "not_found", "artifact");
+                artifact = Results.Stream(stream, mime, enableRangeProcessing: stream.CanSeek);
+            }
+            else
+            {
+                var bytes = await loader!(uri, cancellationToken);
+                if (bytes is null)
+                    return GatewayJson.Error(404, "not_found", "artifact");
+                artifact = GatewayJson.Raw(bytes.Value, mime, enableRanges: true);
+            }
+            state.Audit.Write("artifact_access", deviceId: GatewayAuthentication.Device(context)?.Id, detail: uri);
+            context.Response.Headers.XContentTypeOptions = "nosniff";
+            context.Response.Headers.ContentSecurityPolicy = "sandbox";
+            return artifact;
         });
     }
 }

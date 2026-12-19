@@ -13,7 +13,9 @@ public sealed record RemoteModelChoice(
     string ProviderLabel,
     string ModelId,
     string DisplayName,
-    IReadOnlyList<string> ReasoningLevels);
+    IReadOnlyList<string> ReasoningLevels,
+    bool SupportsAudio = false,
+    bool SupportsVideo = false);
 
 public sealed record RemoteSlashEntry(string Name, string Description, string Kind);
 
@@ -27,6 +29,7 @@ public sealed class RemoteGatewayOptions
     public int Port { get; init; } = 8757;
     public string? DataDirectory { get; init; }
     public Func<string, CancellationToken, ValueTask<ReadOnlyMemory<byte>?>>? ArtifactLoader { get; init; }
+    public Func<string, CancellationToken, ValueTask<Stream?>>? ArtifactStreamLoader { get; init; }
     public Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask<ArtifactThumbnail?>>? ArtifactThumbnailGenerator { get; init; }
     public string? ProductVersion { get; init; }
     public Func<RemoteModelCatalog>? ModelCatalog { get; init; }

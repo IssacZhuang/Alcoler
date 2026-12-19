@@ -71,6 +71,8 @@ internal sealed class ChromiumSuite : IDisposable
         new("download_media returns exact fixture bytes", false, DownloadMediaAsync),
         new("download_media converts AVIF images and retains unconvertible files", false, DownloadImagesAsync),
         new("bounded WebM recording completes with EBML media", false, RecordingAsync),
+        new("canvas recording does not tap page Web Audio graphs or live streams", false, UnsupportedAudioSourcesAsync),
+        new("page audio is opt-in and records a local tone with or without video", false, PageAudioRecordingAsync),
         new("recording waits for recorder readiness after a delayed first frame", false, RecordingFirstFrameDelayAsync),
         new("target=_blank popup is adopted as a new session tab", true, PopupAsync),
         new("blank popup adopts a legitimate delayed navigation", true, DelayedPopupAsync),
@@ -488,6 +490,95 @@ internal sealed class ChromiumSuite : IDisposable
 
     private Task RecordingAsync() => AssertRecordingAsync((verb, input) => CommandAsync(verb, input, _tab), 1500, 4);
 
+    private async Task UnsupportedAudioSourcesAsync()
+    {
+        try
+        {
+            await AssertJsAsync("""
+                async () => {
+                  const ctx=new AudioContext(), source=ctx.createOscillator(), gain=ctx.createGain();
+                  const canvas=document.createElement('canvas'), output=ctx.createMediaStreamDestination();
+                  window.audioProbe={ctx,source,canvas,output};
+                  gain.gain.value=0;source.connect(gain).connect(ctx.destination);source.connect(output);source.start();
+                  canvas.style.cssText='position:fixed;left:0;top:0';document.body.append(canvas);
+                  canvas.getContext('2d').fillRect(0,0,80,80);
+                  await ctx.resume();return ctx.state==='running';
+                }
+                """);
+            var missing = await RawAsync("record_start", D(("audioOnly", true)), _tab);
+            Check(!missing.Ok && missing.Error?.Contains("No accessible page audio", StringComparison.Ordinal) == true,
+                "Audio-only recording without a source should explain why it failed: " + missing.Error);
+            var failed = await RawAsync("record_status", tab: _tab);
+            Check(!failed.Ok && failed.Media is null, "A failed start returned an earlier recording.");
+            await AssertRecordingAsync((verb, input) => CommandAsync(verb, input, _tab), 500, 5, audio: true, expectSilentFallback: true);
+            await AssertJsAsync("""
+                async () => {
+                  const live=document.createElement('audio');audioProbe.live=live;
+                  live.srcObject=audioProbe.output.stream;live.muted=true;document.body.append(live);
+                  await live.play();return !live.paused && audioProbe.ctx.currentTime>0;
+                }
+                """);
+            var excluded = await RawAsync("record_start", D(("audioOnly", true)), _tab);
+            Check(!excluded.Ok, "A live srcObject stream was accepted for recording.");
+            await AssertJsAsync("audioProbe.live.srcObject.getAudioTracks()[0].readyState==='live' && !audioProbe.live.paused");
+        }
+        finally
+        {
+            await CommandAsync("evaluate", D(("expression", """
+                async () => {
+                  const p=window.audioProbe;if(!p)return;
+                  p.source.stop();p.canvas.remove();p.live?.remove();p.output.stream.getTracks().forEach(t=>t.stop());
+                  await p.ctx.close();delete window.audioProbe;
+                }
+                """)), _tab);
+        }
+    }
+
+    private async Task PageAudioRecordingAsync()
+    {
+        Task<BrowserActionResult> Run(string verb, Dictionary<string, object?>? input) => CommandAsync(verb, input, _tab);
+        try
+        {
+            await AssertJsAsync("""
+                async () => {
+                  const rate=8000, samples=rate*10;
+                  const wav=new Uint8Array(44+samples*2), v=new DataView(wav.buffer);
+                  const tag=(offset,text)=>wav.set(new TextEncoder().encode(text),offset);
+                  tag(0,'RIFF');v.setUint32(4,wav.length-8,true);tag(8,'WAVEfmt ');
+                  v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+                  v.setUint32(24,rate,true);v.setUint32(28,rate*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
+                  tag(36,'data');v.setUint32(40,samples*2,true);
+                  for(let i=0;i<samples;i++)v.setInt16(44+i*2,16000*Math.sin(2*Math.PI*440*i/rate),true);
+                  const a=document.createElement('audio');a.id='recording-tone';a.muted=true;a.loop=true;
+                  a.src=URL.createObjectURL(new Blob([wav],{type:'audio/wav'}));document.body.append(a);
+                  await a.play();return !a.paused;
+                }
+                """);
+            await AssertRecordingAsync(Run, 500, 5);
+            await AssertRecordingAsync(Run, 900, 5, audio: true);
+            var bytes = await AssertRecordingAsync(Run, 900, 5, audioOnly: true);
+            var decoded = Structured(await Run("evaluate", D(("expression", """
+                async data => {
+                  const context=new OfflineAudioContext(1,1,48000);
+                  const buffer=await context.decodeAudioData(Uint8Array.from(atob(data),c=>c.charCodeAt(0)).buffer);
+                  return {duration:buffer.duration,signal:buffer.getChannelData(0).some(x=>Math.abs(x)>0.05)};
+                }
+                """), ("arg", Convert.ToBase64String(bytes)))));
+            Check(decoded.GetProperty("signal").GetBoolean() && decoded.GetProperty("duration").GetDouble() > 0.3,
+                "Recorded WebM did not decode to a non-silent tone: " + decoded);
+            await Run("record_start", D(("audioOnly", true)));
+            await Run("record_cancel", null);
+            var cancelled = await Run("record_status", null);
+            Equal("cancelled", Structured(cancelled).GetProperty("state").GetString(), "Cancelled audio status");
+            Check(cancelled.Media is null, "Cancelled audio returned media.");
+            await AssertJsAsync("() => {const a=document.querySelector('#recording-tone');return a.muted && !a.paused && a.currentTime>0;}");
+        }
+        finally
+        {
+            await Run("evaluate", D(("expression", "() => {const a=document.querySelector('#recording-tone');if(a){a.pause();URL.revokeObjectURL(a.src);a.remove();}}")));
+        }
+    }
+
     private async Task RecordingFirstFrameDelayAsync()
     {
         var tab = "recording-probe-" + Guid.NewGuid().ToString("N");
@@ -515,9 +606,17 @@ internal sealed class ChromiumSuite : IDisposable
         finally { await _host.ClosePageAsync(tab, CancellationToken.None); }
     }
 
-    private async Task AssertRecordingAsync(Func<string, Dictionary<string, object?>?, Task<BrowserActionResult>> run, int duration, int fps)
+    private async Task<byte[]> AssertRecordingAsync(Func<string, Dictionary<string, object?>?, Task<BrowserActionResult>> run,
+        int duration, int fps, bool audio = false, bool audioOnly = false, bool expectSilentFallback = false)
     {
-        await run("record_start", D(("maxDurationMs", duration), ("fps", fps)));
+        var input = D(("maxDurationMs", duration), ("fps", fps));
+        if (audio) input["audio"] = true;
+        if (audioOnly) input["audioOnly"] = true;
+        var started = Structured(await run("record_start", input));
+        var expectAudio = (audio || audioOnly) && !expectSilentFallback;
+        Equal(expectAudio, started.GetProperty("audio").GetBoolean(), "Recording started with expected audio: " + started);
+        Equal(audioOnly, started.GetProperty("audioOnly").GetBoolean(), "Audio-only mode");
+        if (expectSilentFallback) Check(started.TryGetProperty("audioWarning", out _), "Missing silent fallback warning.");
         BrowserActionResult? completed = null;
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < TimeSpan.FromSeconds(30))
@@ -529,10 +628,15 @@ internal sealed class ChromiumSuite : IDisposable
             await Task.Delay(100, _ct);
         }
         Check(completed is not null, "Bounded recording did not finish.");
-        Equal("video/webm", completed!.MediaType, "Recording MIME");
+        Equal(audioOnly ? "audio/webm" : "video/webm", completed!.MediaType, "Recording MIME");
+        var metadata = Structured(completed);
+        Equal(expectAudio, metadata.GetProperty("audio").GetBoolean(), "Completed recording audio");
+        if (expectSilentFallback) Check(metadata.TryGetProperty("audioWarning", out _), "Status lost the silent fallback warning.");
         var bytes = completed.Media ?? throw new InvalidOperationException("Completed recording omitted media bytes.");
-        Check(bytes.Length > 0, "Recording media was empty.");
-        Check(bytes.AsSpan(0, 4).SequenceEqual(EbmlSignature), "Recording did not start with a WebM EBML signature.");
+        Check(bytes.AsSpan().StartsWith(EbmlSignature), "Recording did not start with a WebM EBML signature.");
+        Equal(expectAudio, bytes.AsSpan().IndexOf("A_OPUS"u8) >= 0, "WebM Opus audio track");
+        Equal(!audioOnly, bytes.AsSpan().IndexOf("V_VP"u8) >= 0, "WebM VP video track");
+        return bytes;
     }
 
     private async Task PopupAsync()

@@ -182,6 +182,16 @@ internal sealed class CompactContentVersion : IDisposable
                 Add(file.MimeType);
                 Add(file.FileName);
                 Add(file.ProviderReady);
+                Add(file.MediaInfo is not null);
+                if (file.MediaInfo is { } info)
+                {
+                    Add(info.DurationSeconds.ToString(CultureInfo.InvariantCulture));
+                    Add(info.Width);
+                    Add(info.Height);
+                    Add(info.SourceFps.ToString(CultureInfo.InvariantCulture));
+                    Add(info.HasAudio);
+                    Add(info.ByteLength.ToString(CultureInfo.InvariantCulture));
+                }
                 break;
             case AttachmentPart attachment:
                 Add("attachment");

@@ -19,16 +19,42 @@ public sealed partial class ComposerViewModel : ObservableObject
     public ComposerViewModel(ComposerPromptHistory? history = null)
     {
         _history = history ?? SharedHistory;
-        Attachments.CollectionChanged += (_, _) =>
-        {
-            OnPropertyChanged(nameof(HasAttachments));
-            NotifySendState();
-        };
+        Attachments.CollectionChanged += (_, _) => UpdateAttachmentState();
+        MediaAttachments.CollectionChanged += (_, _) => UpdateAttachmentState();
     }
 
     public ObservableCollection<ComposerImageAttachment> Attachments { get; } = [];
+    public ObservableCollection<ComposerMediaAttachment> MediaAttachments { get; } = [];
 
-    public bool HasAttachments => Attachments.Count > 0;
+    public bool HasAttachments => Attachments.Count > 0 || MediaAttachments.Count > 0;
+    internal int RemainingAttachments => MediaFormats.MaxCount - Attachments.Count - MediaAttachments.Count;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSend))]
+    private bool _isAttaching;
+
+    private ModelChoice? _attachmentModel;
+    public string? MediaWarning { get; private set; }
+
+    internal void ConfigureAttachments(ModelChoice? choice)
+    {
+        if (ReferenceEquals(choice, _attachmentModel))
+            return;
+        _attachmentModel = choice;
+        UpdateAttachmentState();
+    }
+
+    private void UpdateAttachmentState()
+    {
+        var unsupported = MediaAttachments.FirstOrDefault(item => item.IsAudio
+            ? _attachmentModel?.SupportsAudio != true : _attachmentModel?.SupportsVideo != true
+                && !(item.MimeType == "video/webm" && _attachmentModel?.SupportsAudio == true));
+        MediaWarning = unsupported is null ? null : Loc.Get("composer_media_unsupported",
+            Loc.Get(unsupported.IsAudio ? "settings_model_audio_input" : "settings_model_video_input"));
+        OnPropertyChanged(nameof(MediaWarning));
+        OnPropertyChanged(nameof(HasAttachments));
+        NotifySendState();
+    }
 
     [ObservableProperty]
     private string? _inputError;
@@ -45,18 +71,25 @@ public sealed partial class ComposerViewModel : ObservableObject
         }
     }
 
-    public void AddAttachments(IReadOnlyList<ComposerImageAttachment> images)
+    public void AddAttachments(IReadOnlyList<ComposerImageAttachment> images) => AddAttachments(images, []);
+
+    public void AddAttachments(IReadOnlyList<ComposerImageAttachment> images, IReadOnlyList<ComposerMediaAttachment> media)
     {
-        if (Attachments.Count + images.Count > 8)
+        var tooMany = images.Count + media.Count > RemainingAttachments;
+        if (tooMany || MediaAttachments.Sum(item => item.Size) + media.Sum(item => item.Size) > MediaFormats.MaxVideoBytes)
         {
             foreach (var image in images)
                 image.Dispose();
-            InputError = Loc.Get("composer_attachment_limit");
+            foreach (var attachment in media)
+                attachment.Dispose();
+            InputError = Loc.Get(tooMany ? "composer_attachment_limit" : "composer_media_limit");
             return;
         }
         InputError = null;
         foreach (var image in images)
             Attachments.Add(image);
+        foreach (var attachment in media)
+            MediaAttachments.Add(attachment);
     }
 
     public void RemoveAttachment(ComposerImageAttachment image)
@@ -65,9 +98,17 @@ public sealed partial class ComposerViewModel : ObservableObject
             image.Dispose();
     }
 
+    public void RemoveAttachment(ComposerMediaAttachment attachment)
+    {
+        if (MediaAttachments.Remove(attachment))
+            attachment.Dispose();
+    }
+
     public void ClearAttachments()
     {
         foreach (var attachment in Attachments.ToArray())
+            RemoveAttachment(attachment);
+        foreach (var attachment in MediaAttachments.ToArray())
             RemoveAttachment(attachment);
     }
 
@@ -211,12 +252,12 @@ public sealed partial class ComposerViewModel : ObservableObject
 
     private bool MatchesSessionState => Mode == SessionMode && PlanEnabled == SessionPlanEnabled;
 
-    public bool CanSend => !IsSending && (!string.IsNullOrWhiteSpace(Draft) || HasAttachments)
-        && (!IsTurnActive || MatchesSessionState);
+    public bool CanSend => !IsSending && !IsAttaching && MediaWarning is null
+        && (!string.IsNullOrWhiteSpace(Draft) || HasAttachments) && (!IsTurnActive || MatchesSessionState);
 
-    public string SendHint => IsTurnActive
+    public string SendHint => MediaWarning ?? (IsTurnActive
         ? MatchesSessionState ? Loc.Get("composer_send_hint_queue") : Loc.Get("composer_send_hint_stop_first")
-        : Loc.Get("composer_send_hint_send");
+        : Loc.Get("composer_send_hint_send"));
 
     public void ClearIfSendable(string sentText, IReadOnlyList<InputImageBlock>? images = null)
     {

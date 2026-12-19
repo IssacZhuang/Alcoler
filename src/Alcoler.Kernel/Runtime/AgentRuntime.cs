@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Alcoler.Contracts.Commands;
 using Alcoler.Contracts.Conversation;
 using Alcoler.Contracts.Events;
@@ -261,47 +263,116 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
             ActiveWorkflows: parent.ActiveWorkflows,
             PlanEnabled: parent.PlanEnabled);
         var copied = active.Take(copyEnd).Select(storedMessage => storedMessage.Message).ToList();
-        var events = new List<SequencedEvent>(copied.Count + completedTails.Count);
-        long sequence = 1;
-        foreach (var message in copied)
-        {
-            var committed = message.Role == MessageRole.User
-                ? (SessionEvent)new UserMessageCommittedEvent(message)
-                : new AssistantMessageCommittedEvent(message);
-            events.Add(new SequencedEvent(sequence++, child.Id, message.CreatedAt, committed));
-            if (completedTails.TryGetValue(message.Id, out var turnId))
-            {
-                events.Add(new SequencedEvent(sequence++, child.Id, message.CreatedAt,
-                    new TurnCompletedEvent(turnId, TurnOutcome.Completed)));
-            }
-        }
-
-        await _options.Store.UpsertSessionAsync(child, cancellationToken).ConfigureAwait(false);
+        var media = new Dictionary<string, string>(StringComparer.Ordinal);
+        var childStored = false;
         try
         {
-            if (copied.Count > 0)
+            await CopyForkMediaAsync(parent.Id, child.Id, copied, media, cancellationToken).ConfigureAwait(false);
+            var events = new List<SequencedEvent>(copied.Count + completedTails.Count);
+            long sequence = 1;
+            foreach (var message in copied)
             {
-                await _options.Store.AppendMessagesAsync(child.Id, copied, 0, cancellationToken).ConfigureAwait(false);
+                events.Add(new SequencedEvent(sequence++, child.Id, message.CreatedAt, SessionRestore.MessageCommitted(message)));
+                if (completedTails.TryGetValue(message.Id, out var turnId))
+                {
+                    events.Add(new SequencedEvent(sequence++, child.Id, message.CreatedAt,
+                        new TurnCompletedEvent(turnId, TurnOutcome.Completed)));
+                }
             }
-            if (events.Count > 0)
-            {
-                await _options.Store.AppendDurableEventsAsync(events, cancellationToken).ConfigureAwait(false);
-            }
+
+            await _options.Store.UpsertSessionAsync(child, cancellationToken).ConfigureAwait(false);
+            childStored = true;
+            await _options.Store.AppendMessagesAsync(child.Id, copied, 0, cancellationToken).ConfigureAwait(false);
+            await _options.Store.AppendDurableEventsAsync(events, cancellationToken).ConfigureAwait(false);
             await CreateRuntimeAsync(child, isNewSession: false, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            try
+            if (childStored)
             {
-                await _options.Store.DeleteSessionAsync(child.Id, CancellationToken.None).ConfigureAwait(false);
+                try { await _options.Store.DeleteSessionAsync(child.Id, CancellationToken.None).ConfigureAwait(false); }
+                catch { }
             }
-            catch
+            foreach (var uri in media.Values)
             {
+                try { await _options.Artifacts.DeleteAsync(uri, CancellationToken.None).ConfigureAwait(false); }
+                catch { }
             }
             throw;
         }
         SessionListChanged?.Invoke();
         return new SessionHandle(child.Id, child.WorkspaceRoot, child.Title);
+    }
+
+    private async Task CopyForkMediaAsync(
+        SessionId source, SessionId child, List<ConversationMessage> messages, Dictionary<string, string> uris,
+        CancellationToken cancellationToken)
+    {
+        var videoIds = new Dictionary<string, string>(StringComparer.Ordinal);
+        var missingSegment = false;
+        foreach (var part in messages.SelectMany(message => message.Parts))
+        {
+            if (part is FilePart file)
+                await CopyAsync(file.ArtifactUri, file.MimeType).ConfigureAwait(false);
+            else if (part is ToolResultPart result)
+                foreach (var item in result.Content.OfType<ToolResultMedia>())
+                    await CopyAsync(item.ArtifactUri, item.MimeType).ConfigureAwait(false);
+        }
+        if (uris.Count == 0 && !missingSegment)
+            return;
+
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var message = messages[i];
+            messages[i] = message with { Parts = message.Parts.Select(Rewrite).ToArray() };
+        }
+
+        async ValueTask CopyAsync(string uri, string mimeType)
+        {
+            var type = mimeType == VideoReadOutput.MimeType ? mimeType : MediaFormats.CanonicalMimeType(mimeType);
+            if (type is null || uris.ContainsKey(uri))
+                return;
+            try
+            {
+                var copy = await _options.Artifacts.CopyMediaAsync(source, child, uri, type, cancellationToken).ConfigureAwait(false);
+                uris.Add(uri, copy);
+                if (type.StartsWith("video/", StringComparison.Ordinal))
+                    videoIds.Add(InputVideoReferenceBlock.IdFor(uri), InputVideoReferenceBlock.IdFor(copy));
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+            {
+                if (type == VideoReadOutput.MimeType && !await _options.Artifacts.ExistsAsync(uri, cancellationToken).ConfigureAwait(false))
+                {
+                    missingSegment = true;
+                    return;
+                }
+                throw new InvalidOperationException("Unable to copy media from the source conversation.", ex);
+            }
+        }
+
+        ToolResultBlock RewriteResult(ToolResultBlock block)
+        {
+            if (block is not ToolResultMedia item) return block;
+            if (uris.TryGetValue(item.ArtifactUri, out var copy)) return item with { ArtifactUri = copy };
+            return item.MimeType == VideoReadOutput.MimeType ? new ToolResultText(VideoReadOutput.Unavailable) : block;
+        }
+
+        MessagePart Rewrite(MessagePart part)
+        {
+            if (part is FilePart file && uris.TryGetValue(file.ArtifactUri, out var uri))
+                return file with { ArtifactUri = uri };
+            if (part is ToolResultPart result)
+                return result with { Content = result.Content.Select(RewriteResult).ToArray() };
+            if (part is ToolCallPart { ToolName: VideoReadOutput.ReadTool or VideoReadOutput.MetadataTool } call
+                && call.Input.ValueKind == JsonValueKind.Object && call.Input.TryGetProperty("video_id", out var id)
+                && id.ValueKind == JsonValueKind.String && videoIds.TryGetValue(id.GetString()!, out var newId))
+            {
+                var input = JsonObject.Create(call.Input)!;
+                input["video_id"] = newId;
+                return call with { Input = JsonSerializer.SerializeToElement(input) };
+            }
+            return part;
+        }
     }
 
     public ValueTask<IReadOnlyList<SessionSummary>> ListSessionsAsync(string? workspaceRoot, int limit, CancellationToken cancellationToken) =>

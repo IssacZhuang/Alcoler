@@ -59,6 +59,7 @@ public static class TokenEstimator
                     blockCount++;
                     CountContent(ref contentCharacters, ref contentCount,
                         MediaFilePlaceholderLength(file.FileName ?? file.ArtifactUri));
+                    contentCharacters += 3L * MediaBudget.Tokens(file.MimeType, file.MediaInfo);
                     break;
             }
         }
@@ -88,6 +89,8 @@ public static class TokenEstimator
                 InputTextBlock value => value.Text.Length,
                 InputReasoningBlock value => value.Text.Length,
                 InputImageBlock image => AttachedImagePlaceholderLength(image.MimeType),
+                InputAudioBlock audio => AttachedImagePlaceholderLength(audio.MimeType),
+                InputVideoReferenceBlock video => video.VideoId.Length,
                 InputToolResultBlock result => result.Content.Length,
                 _ => 0,
             };
@@ -107,7 +110,7 @@ public static class TokenEstimator
                 }
             }
         }
-        return (int)Math.Min(int.MaxValue, (contentCharacters + toolCharacters + 2) / 3);
+        return (int)Math.Min(int.MaxValue, (contentCharacters + toolCharacters + 2) / 3 + MediaBudget.Tokens(message));
     }
 
     public static int EstimateHistoryTokens(IReadOnlyList<ConversationMessage> messages)
@@ -194,7 +197,8 @@ public static class TokenEstimator
         {
             Reset();
             WriteMessage(_writer, message);
-            return Complete();
+            var measured = Complete();
+            return (measured.Characters, measured.Tokens + MediaBudget.Tokens(message));
         }
 
         public void Dispose()
@@ -335,6 +339,14 @@ public static class TokenEstimator
                 case InputImageBlock image:
                     WriteImageEstimate(writer, image);
                     break;
+                case InputAudioBlock audio:
+                    writer.WriteString("type", "audio");
+                    writer.WriteString("mimeType", audio.MimeType);
+                    break;
+                case InputVideoReferenceBlock video:
+                    writer.WriteString("type", "video_reference");
+                    writer.WriteString("id", video.VideoId);
+                    break;
                 case InputToolCallBlock call:
                     writer.WriteString("type", "tool_call");
                     writer.WriteString("id", call.Id.Value);
@@ -397,7 +409,8 @@ public static class TokenEstimator
                     count++;
                     break;
                 case ToolResultMedia media:
-                    textLength += MediaFilePlaceholderLength(media.FileName ?? media.ArtifactUri);
+                    textLength += MediaFilePlaceholderLength(media.FileName ?? media.ArtifactUri)
+                        + 3 * MediaBudget.Tokens(media.MimeType, media.MediaInfo);
                     count++;
                     break;
             }

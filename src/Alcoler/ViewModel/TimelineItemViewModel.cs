@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Alcoler.Contracts.Conversation;
+using Alcoler.Contracts.Models;
 using Alcoler.Contracts.Projections;
 using Alcoler.Localization;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -31,6 +32,24 @@ public abstract partial class TimelineItemViewModel : ObservableObject
     }
 }
 
+public sealed record TimelineMediaItem(string ArtifactUri, string MimeType, string? FileName, MediaInfo? Info)
+{
+    public string Name => string.IsNullOrWhiteSpace(FileName) ? $"attachment.{MediaFormats.Extension(MimeType)}" : FileName;
+    public string OpenLabel => Loc.Get("media_open", Name);
+    public string Description
+    {
+        get
+        {
+            var kind = Loc.Get(MediaFormats.CanonicalMimeType(MimeType)?.StartsWith("audio/", StringComparison.Ordinal) == true
+                ? "models_audio" : "models_video");
+            if (Info is not { DurationSeconds: > 0 and < 86400 })
+                return kind;
+            var duration = TimeSpan.FromSeconds(Info.DurationSeconds);
+            return $"{kind} · {duration.ToString(duration.TotalHours >= 1 ? @"h\:mm\:ss" : @"m\:ss")}";
+        }
+    }
+}
+
 public sealed partial class UserMessageItemViewModel : TimelineItemViewModel
 {
     public UserMessageItemViewModel(string rowId, string text, IReadOnlyList<FilePart>? images = null,
@@ -38,7 +57,13 @@ public sealed partial class UserMessageItemViewModel : TimelineItemViewModel
     {
         Id = id;
         Text = text;
-        Images = images ?? [];
+        Attachments = images ?? [];
+        if (Attachments.Count > 0)
+        {
+            Images = [.. Attachments.Where(file => file.MimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))];
+            Media = [.. Attachments.Where(file => MediaFormats.CanonicalMimeType(file.MimeType) is not null)
+                .Select(file => new TimelineMediaItem(file.ArtifactUri, file.MimeType, file.FileName, file.MediaInfo))];
+        }
         CanRewind = canRewind;
         At = at;
     }
@@ -51,7 +76,9 @@ public sealed partial class UserMessageItemViewModel : TimelineItemViewModel
 
     public DateTimeOffset At { get; }
 
-    public IReadOnlyList<FilePart> Images { get; }
+    public IReadOnlyList<FilePart> Attachments { get; }
+    public IReadOnlyList<FilePart> Images { get; } = [];
+    public IReadOnlyList<TimelineMediaItem> Media { get; } = [];
 
     public bool HasImages => Images.Count > 0;
 
@@ -554,6 +581,9 @@ public sealed partial class ToolCallItemViewModel : TimelineItemViewModel
     private IReadOnlyList<ToolResultMedia> _imageMedia = [];
 
     [ObservableProperty]
+    private IReadOnlyList<TimelineMediaItem> _media = [];
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasError), nameof(ShowStatus), nameof(DisplayStatusText))]
     private bool _isError;
 
@@ -659,6 +689,11 @@ public sealed partial class ToolCallItemViewModel : TimelineItemViewModel
                 : [.. row.Output.OfType<ToolResultMedia>().Where(media => media.MimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))];
             if (!ImageMedia.SequenceEqual(images))
                 ImageMedia = images;
+            TimelineMediaItem[] media = row.Output is null ? [] : [.. row.Output.OfType<ToolResultMedia>()
+                .Where(item => MediaFormats.CanonicalMimeType(item.MimeType) is not null)
+                .Select(item => new TimelineMediaItem(item.ArtifactUri, item.MimeType, item.FileName, item.MediaInfo))];
+            if (!Media.SequenceEqual(media))
+                Media = media;
         }
     }
 

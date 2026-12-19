@@ -46,6 +46,7 @@ public sealed partial class ModelViewModel : ObservableObject
         ?? Loc.Get("settings_context_unknown"));
     public bool EffectiveSupportsImage { get => EffectiveProperties.SupportsImage; set => SupportsImage = value; }
     public bool EffectiveSupportsVideo { get => EffectiveProperties.SupportsVideo; set => SupportsVideo = value; }
+    public bool EffectiveSupportsAudio { get => EffectiveProperties.SupportsAudio; set => SupportsAudio = value; }
     public bool EffectiveSupportsPdf { get => EffectiveProperties.SupportsPdf; set => SupportsPdf = value; }
     public bool EffectiveSupportsJsonSchemaOutput { get => EffectiveProperties.SupportsJsonSchemaOutput; set => SupportsJsonSchemaOutput = value; }
     public bool EffectiveSupportsNativeWebSearch { get => EffectiveProperties.SupportsNativeWebSearch; set => SupportsNativeWebSearch = value; }
@@ -108,7 +109,7 @@ public sealed partial class ModelViewModel : ObservableObject
         {
             nameof(EffectiveProperties), nameof(Defaults), nameof(ContextWindowPlaceholder), nameof(MaxOutputTokensPlaceholder),
             nameof(ReasoningMappingPlaceholder), nameof(ContextBadge), nameof(ContextDescription), nameof(EffectiveSupportsImage),
-            nameof(EffectiveSupportsVideo), nameof(EffectiveSupportsPdf), nameof(EffectiveSupportsJsonSchemaOutput),
+            nameof(EffectiveSupportsVideo), nameof(EffectiveSupportsAudio), nameof(EffectiveSupportsPdf), nameof(EffectiveSupportsJsonSchemaOutput),
             nameof(EffectiveSupportsNativeWebSearch), nameof(EffectiveSupportsMidConversationSystem), nameof(HasReasoning),
         }) OnPropertyChanged(property);
     }
@@ -220,6 +221,7 @@ public sealed partial class ModelConfigurationViewModel : ObservableObject
         Draft.MaxOutputTokens = ModelViewModel.FormatTokens(effective.DefaultMaxOutputTokens);
         Draft.SupportsImage = effective.SupportsImage;
         Draft.SupportsVideo = effective.SupportsVideo;
+        Draft.SupportsAudio = effective.SupportsAudio;
         Draft.SupportsPdf = effective.SupportsPdf;
         Draft.SupportsJsonSchemaOutput = effective.SupportsJsonSchemaOutput;
         Draft.SupportsNativeWebSearch = effective.SupportsNativeWebSearch;

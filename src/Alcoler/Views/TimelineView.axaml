@@ -13,6 +13,18 @@
              Background="{DynamicResource AlcolerBackground}">
   <UserControl.Resources>
     <views:ConversationIconConverter x:Key="ConversationIcon" />
+    <DataTemplate x:Key="MediaTemplate" x:DataType="vm:TimelineMediaItem">
+      <Button Classes="ghost mediaPreview" Click="OnOpenMediaClick" Margin="0,0,6,4" Padding="8,6"
+              ToolTip.Tip="{Binding OpenLabel}" AutomationProperties.Name="{Binding OpenLabel}">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <controls:Icon Classes="icon" Data="M8 5v14l12-7Z" />
+          <StackPanel MaxWidth="210" Spacing="2">
+            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" FontSize="{DynamicResource AlcolerFontBase}" />
+            <TextBlock Text="{Binding Description}" Foreground="{DynamicResource AlcolerTextSecondary}" FontSize="{DynamicResource AlcolerFontSmall}" />
+          </StackPanel>
+        </StackPanel>
+      </Button>
+    </DataTemplate>
     <ControlTheme x:Key="ConversationScrollThumb" TargetType="Thumb">
       <Setter Property="Template">
         <ControlTemplate>
@@ -383,6 +395,11 @@
                             </DataTemplate>
                           </ItemsControl.ItemTemplate>
                         </ItemsControl>
+                        <ItemsControl ItemsSource="{Binding Media}" ItemTemplate="{StaticResource MediaTemplate}" IsVisible="{Binding !!Media.Count}">
+                          <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate><WrapPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+                          </ItemsControl.ItemsPanel>
+                        </ItemsControl>
                         <controls:ConversationSelectableTextBlock Text="{Binding Text}" TextWrapping="Wrap" FontFamily="{DynamicResource AlcolerFontPrimary}"
                                                                   FontSize="{DynamicResource AlcolerFontBase}" LineHeight="24.5"
                                                                   IsVisible="{Binding !!Text}" Foreground="{DynamicResource AlcolerTextPrimary}" />
@@ -531,6 +548,11 @@
                                                     ToolTip.Tip="{Binding FileName}" Margin="0,0,6,4" />
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <ItemsControl ItemsSource="{Binding Media}" ItemTemplate="{StaticResource MediaTemplate}" IsVisible="{Binding !!Media.Count}" Margin="24,8,0,4">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate><WrapPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
                   </ItemsControl>
                   <Border Classes="toolDetails" Margin="8,12,0,0" Padding="14,0,0,0"
                           BorderThickness="0"

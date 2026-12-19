@@ -255,7 +255,7 @@ internal static class ModelRequestOptions
             System.Globalization.CultureInfo.InvariantCulture, out tokens);
     }
 
-    internal static void ValidateRequest(ModelRequest request, ModelProperties properties)
+    internal static void ValidateRequest(ModelRequest request, ModelProperties properties, bool responsesMedia = false)
     {
         if (!properties.SupportsToolCall && (request.Tools.Count > 0 || request.Messages.Any(m => m.Content.Any(b => b is InputToolCallBlock or InputToolResultBlock))))
             throw new ArgumentException("This model does not support tool calls. Choose a tool-capable model or remove tools from the request.");
@@ -263,7 +263,13 @@ internal static class ModelRequestOptions
             throw new ArgumentException("This model does not support provider-native WebSearch.");
         foreach (var message in request.Messages)
             foreach (var block in message.Content)
-                if (block is not (InputTextBlock or InputReasoningBlock or InputImageBlock or InputToolCallBlock or InputToolResultBlock))
+                if (block switch
+                {
+                    InputAudioBlock or InputToolResultBlock { Audio.Count: > 0 } => !responsesMedia || !properties.SupportsAudio,
+                    InputVideoReferenceBlock or InputToolResultBlock { VideoOutput: not null } => !responsesMedia || !properties.SupportsVideo,
+                    InputTextBlock or InputReasoningBlock or InputImageBlock or InputToolCallBlock or InputToolResultBlock => false,
+                    _ => true,
+                })
                     throw new ArgumentException($"Unsupported model input block '{block.GetType().Name}'.");
     }
 
@@ -287,6 +293,8 @@ internal static class ModelRequestOptions
                 if (property.Name is "properties" or "$defs" or "definitions")
                 {
                     if (property.Value.ValueKind != JsonValueKind.Object) return false;
+                    // Responses implicitly requires every declared property unless the tool opts out of strict mode.
+                    if (property.NameEquals("properties") && !AllPropertiesRequired(schema, property.Value)) return false;
                     foreach (var entry in property.Value.EnumerateObject())
                         if (!SupportsStrictSchema(entry.Value)) return false;
                     continue;
@@ -298,6 +306,21 @@ internal static class ModelRequestOptions
         if (schema.ValueKind != JsonValueKind.Array) return true;
         foreach (var item in schema.EnumerateArray())
             if (!SupportsStrictSchema(item)) return false;
+        return true;
+    }
+
+    private static bool AllPropertiesRequired(JsonElement schema, JsonElement properties)
+    {
+        var count = properties.GetPropertyCount();
+        if (count == 0) return true;
+        if (!schema.TryGetProperty("required", out var required) || required.ValueKind != JsonValueKind.Array
+            || required.GetArrayLength() != count) return false;
+
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var name in required.EnumerateArray())
+            if (name.ValueKind != JsonValueKind.String || !names.Add(name.GetString()!)) return false;
+        foreach (var property in properties.EnumerateObject())
+            if (!names.Contains(property.Name)) return false;
         return true;
     }
 

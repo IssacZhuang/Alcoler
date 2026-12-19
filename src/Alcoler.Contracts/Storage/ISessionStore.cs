@@ -96,7 +96,47 @@ public interface IArtifactStore
         ReadOnlyMemory<byte> data,
         CancellationToken cancellationToken);
 
+    ValueTask<ArtifactReference> ImportMediaAsync(
+        SessionId sessionId,
+        string fileName,
+        string mimeType,
+        Stream source,
+        CancellationToken cancellationToken) =>
+        ImportBufferedAsync(SaveAsync, sessionId, fileName, mimeType, source, cancellationToken);
+
+    internal static async ValueTask<ArtifactReference> ImportBufferedAsync(
+        Func<SessionId, string, string, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ArtifactReference>> save,
+        SessionId sessionId, string fileName, string mimeType, Stream source, CancellationToken cancellationToken)
+    {
+        var type = MediaFormats.ValidateDeclaration(fileName, mimeType);
+        using var buffer = new MemoryStream();
+        await MediaFormats.CopyBoundedAsync(source, buffer, type, cancellationToken).ConfigureAwait(false);
+        var bytes = buffer.GetBuffer().AsMemory(0, (int)buffer.Length);
+        var artifact = await save(sessionId, fileName, type, bytes, cancellationToken).ConfigureAwait(false);
+        var info = artifact.MediaInfo ?? (type.StartsWith("audio/", StringComparison.Ordinal) ? new MediaInfo(0, 0, 0, 0, true) : null);
+        return info is null ? artifact : artifact with { MediaInfo = info with { ByteLength = bytes.Length } };
+    }
+
+    // The returned URI must belong to a new artifact, safe to delete on fork rollback.
+    ValueTask<string> CopyMediaAsync(
+        SessionId sourceSessionId, SessionId destinationSessionId, string artifactUri, string mimeType,
+        CancellationToken cancellationToken) =>
+        ValueTask.FromException<string>(new NotSupportedException("This artifact store does not support copying session media."));
+
     ValueTask<ReadOnlyMemory<byte>?> TryLoadAsync(string artifactUri, CancellationToken cancellationToken);
+
+    async ValueTask<Stream?> OpenReadAsync(string artifactUri, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var data = await TryLoadAsync(artifactUri, cancellationToken).ConfigureAwait(false);
+        if (data is not { } bytes)
+            return null;
+        return System.Runtime.InteropServices.MemoryMarshal.TryGetArray(bytes, out var segment)
+            ? new MemoryStream(segment.Array!, segment.Offset, segment.Count, writable: false)
+            : new MemoryStream(bytes.ToArray(), writable: false);
+    }
+
+    ValueTask DeleteAsync(string artifactUri, CancellationToken cancellationToken) => ValueTask.CompletedTask;
 
     // Stores with metadata access should override this to avoid reading payload bytes.
     async ValueTask<bool> ExistsAsync(string artifactUri, CancellationToken cancellationToken) =>

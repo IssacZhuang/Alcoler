@@ -6,13 +6,24 @@ using Alcoler.Contracts.Workspace;
 
 namespace Alcoler.Contracts.Tools;
 
-public sealed record ArtifactReference(string Uri, string MimeType, string FileName);
+public sealed record ArtifactReference(string Uri, string MimeType, string FileName, Models.MediaInfo? MediaInfo = null);
 
 public interface IToolWorkspace
 {
     string Root { get; }
 
     string ResolvePath(string path);
+
+    ValueTask<ArtifactReference> ImportMediaAsync(
+        SessionId sessionId,
+        string fileName,
+        string mimeType,
+        Stream source,
+        CancellationToken cancellationToken) =>
+        Storage.IArtifactStore.ImportBufferedAsync(SaveArtifactAsync, sessionId, fileName, mimeType, source, cancellationToken);
+
+    ValueTask<bool> ArtifactExistsAsync(string artifactUri, CancellationToken cancellationToken) =>
+        ValueTask.FromResult(false);
 
     ValueTask<ArtifactReference> SaveArtifactAsync(
         SessionId sessionId,
@@ -39,7 +50,8 @@ public sealed record ToolExecutionContext(
     ISubagentTasks? Subagents = null,
     ITurnInputSignal? TurnInputSignal = null,
     string? ToolOutputRoot = null,
-    IProviderWebSearch? ProviderSearch = null);
+    IProviderWebSearch? ProviderSearch = null,
+    IReadOnlyDictionary<string, Models.InputVideoReferenceBlock>? VideoSources = null);
 
 public sealed record FileChangeStats(int Added, int Removed);
 
