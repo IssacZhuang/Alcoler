@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.0" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Alcoler" />
+    <InternalsVisibleTo Include="Alcoler.Cli" />
+    <InternalsVisibleTo Include="Alcoler.Tests" />
+    <InternalsVisibleTo Include="Alcoler.Cli.Tests" />
+    <EmbeddedResource Include="Models\ModelDefaults.json" LogicalName="Alcoler.Models.ModelDefaults.json" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Alcoler.Contracts\Alcoler.Contracts.csproj" />
+    <ProjectReference Include="..\Alcoler.Kernel\Alcoler.Kernel.csproj" />
+    <!-- The SDK builds references RID-less, so the publish RID reaches Adapters
+         only through AlcoGrepTargetRid (RuntimeIdentifier is stripped there). -->
+    <ProjectReference Include="..\Alcoler.Adapters\Alcoler.Adapters.csproj"
+                      AdditionalProperties="AlcoGrepTargetRid=$(RuntimeIdentifier)" />
+    <ProjectReference Include="..\Alcoler.Browser\Alcoler.Browser.csproj" />
+    <ProjectReference Include="..\Alcoler.Browser.Chromium\Alcoler.Browser.Chromium.csproj" />
+  </ItemGroup>
+</Project>

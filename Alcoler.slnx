@@ -3,7 +3,9 @@
     <Project Path="src/Alcoler.Adapters/Alcoler.Adapters.csproj" />
     <Project Path="src/Alcoler.Browser/Alcoler.Browser.csproj" />
     <Project Path="src/Alcoler.Browser.Chromium/Alcoler.Browser.Chromium.csproj" />
+    <Project Path="src/Alcoler.Cli/Alcoler.Cli.csproj" />
     <Project Path="src/Alcoler.Contracts/Alcoler.Contracts.csproj" />
+    <Project Path="src/Alcoler.Host/Alcoler.Host.csproj" />
     <Project Path="src/Alcoler.Kernel/Alcoler.Kernel.csproj" />
     <Project Path="src/Alcoler.Remote/Alcoler.Remote.csproj" />
     <Project Path="src/Alcoler/Alcoler.csproj" />
@@ -13,6 +15,7 @@
     <Project Path="tests/Alcoler.Browser.Chromium.IntegrationTests/Alcoler.Browser.Chromium.IntegrationTests.csproj" />
     <Project Path="tests/Alcoler.Browser.Chromium.Tests/Alcoler.Browser.Chromium.Tests.csproj" />
     <Project Path="tests/Alcoler.Browser.IntegrationTests/Alcoler.Browser.IntegrationTests.csproj" />
+    <Project Path="tests/Alcoler.Cli.Tests/Alcoler.Cli.Tests.csproj" />
     <Project Path="tests/Alcoler.Kernel.Tests/Alcoler.Kernel.Tests.csproj" />
     <Project Path="tests/Alcoler.Remote.Tests/Alcoler.Remote.Tests.csproj" />
     <Project Path="tests/Alcoler.Tests/Alcoler.Tests.csproj" />

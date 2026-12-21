@@ -25,7 +25,7 @@ public static class AppLog
 
     public static ILogger CreateLogger(string category) => Factory.CreateLogger(category);
 
-    public static void Initialize()
+    public static void Initialize(string? directoryPath = null)
     {
         lock (Gate)
         {
@@ -36,8 +36,9 @@ public static class AppLog
 
             try
             {
+                var logDirectory = string.IsNullOrWhiteSpace(directoryPath) ? DirectoryPath : directoryPath;
                 var minimumLevel = ResolveMinimumLevel();
-                _provider = new FileLoggerProvider(DirectoryPath, minimumLevel);
+                _provider = new FileLoggerProvider(logDirectory, minimumLevel);
                 _factory = LoggerFactory.Create(builder =>
                 {
                     builder.SetMinimumLevel(minimumLevel);
@@ -45,7 +46,7 @@ public static class AppLog
                 });
                 _unhandledLogger = _factory.CreateLogger("Alcoler.Unhandled");
                 _factory.CreateLogger("Alcoler.Startup").LogInformation(
-                    "Alcoler started. Log directory: {LogDirectory}", DirectoryPath);
+                    "Alcoler started. Log directory: {LogDirectory}", logDirectory);
             }
             catch (Exception)
             {

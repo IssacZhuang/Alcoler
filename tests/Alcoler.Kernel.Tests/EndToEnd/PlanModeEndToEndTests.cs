@@ -187,6 +187,8 @@ public class PlanModeEndToEndTests
         Assert.Equal(plan, await File.ReadAllTextAsync(planPath));
 
         await using var resumed = harness.BuildRuntime();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => resumed.ResumeSessionAsync(session.Id, default).AsTask());
+        await runtime.DisposeAsync();
         await resumed.ResumeSessionAsync(session.Id, CancellationToken.None);
         using var resumedProjection = resumed.Subscribe(session.Id);
         Assert.Equal(PermissionMode.Yolo, resumedProjection.Snapshot().State.Mode);
@@ -247,6 +249,8 @@ public class PlanModeEndToEndTests
         await WaitForPhaseAsync(projection, TurnPhase.Idle);
 
         await using var resumed = harness.BuildRuntime();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => resumed.ResumeSessionAsync(session.Id, default).AsTask());
+        await runtime.DisposeAsync();
         await resumed.ResumeSessionAsync(session.Id, CancellationToken.None);
         using var resumedProjection = resumed.Subscribe(session.Id);
         Assert.Equal(PermissionMode.Yolo, resumedProjection.Snapshot().State.Mode);

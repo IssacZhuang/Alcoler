@@ -24,6 +24,8 @@ public sealed record AgentRuntimeOptions
 {
     public required ISessionStore Store { get; init; }
 
+    public bool OwnsStore { get; init; }
+
     public required IArtifactStore Artifacts { get; init; }
 
     public required IReadOnlyList<IModelProvider> Providers { get; init; }
@@ -64,6 +66,8 @@ public sealed record AgentRuntimeOptions
 
     public string? UserSkillsBase { get; init; }
 
+    public string? UserDataDirectory { get; init; }
+
     public Func<IReadOnlyList<string>>? DisabledSkillPathsProvider { get; init; }
 
     public ITodoStore? TodoStore { get; init; }
@@ -77,10 +81,11 @@ public sealed record AgentRuntimeOptions
     public ILoggerFactory? Logging { get; init; }
 }
 
-public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
+public sealed partial class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
 {
     private readonly AgentRuntimeOptions _options;
     private readonly ConcurrentDictionary<SessionId, SessionRuntime> _sessions = new();
+    private readonly ConcurrentDictionary<SessionId, IDisposable> _sessionOwners = new();
     private readonly object _resumeSync = new();
     private readonly Dictionary<SessionId, ResumeGate> _resumeGates = [];
     private readonly ConcurrentDictionary<(SessionId Parent, SessionId Child), SubagentActivitySubscription> _subagentRuntimes = new();
@@ -110,6 +115,7 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
 
     public async ValueTask<SessionHandle> CreateSessionAsync(SessionOptions options, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         if (!_options.Workflows.TryNormalize(options.ActiveWorkflows, out var activeWorkflows, out var workflowError))
         {
             throw new InvalidOperationException(workflowError);
@@ -130,8 +136,9 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
             Shell: options.Shell,
             ActiveWorkflows: activeWorkflows.Count == 0 ? null : activeWorkflows,
             PlanEnabled: options.PlanEnabled);
+        using var owner = new PendingOwnership(_options.Store.AcquireSessionLease(record.Id));
         await _options.Store.UpsertSessionAsync(record, cancellationToken).ConfigureAwait(false);
-        await CreateRuntimeAsync(record, isNewSession: true, cancellationToken).ConfigureAwait(false);
+        await CreateRuntimeAsync(record, owner, isNewSession: true, cancellationToken).ConfigureAwait(false);
         SessionListChanged?.Invoke();
         return new SessionHandle(record.Id, record.WorkspaceRoot, record.Title);
     }
@@ -143,18 +150,56 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
         return record is null ? null : new SessionHandle(record.Id, record.WorkspaceRoot, record.Title);
     }
 
-    public async ValueTask<SessionHandle> ResumeSessionAsync(SessionId sessionId, CancellationToken cancellationToken)
+    public ValueTask<SessionHandle> ResumeSessionAsync(SessionId sessionId, CancellationToken cancellationToken) =>
+        ResumeSessionAsync(sessionId, null, cancellationToken);
+
+    public async ValueTask<SessionHandle> ResumeSessionAsync(
+        SessionId sessionId, ModelSelection? modelOverride, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         using var lease = await LockSessionLifecycleAsync(sessionId, cancellationToken).ConfigureAwait(false);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         if (_sessions.TryGetValue(sessionId, out var active))
+        {
+            if (modelOverride is not null)
+                await SwitchModelAsync(active, modelOverride, cancellationToken).ConfigureAwait(false);
             return new SessionHandle(active.SessionId, active.WorkspaceRoot, active.Title);
+        }
 
+        using var owner = new PendingOwnership(_options.Store.AcquireSessionLease(sessionId));
         var record = await _options.Store.GetSessionAsync(sessionId, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"Session {sessionId.Value} not found.");
-        await CreateRuntimeAsync(record, isNewSession: false, cancellationToken).ConfigureAwait(false);
+        if (modelOverride is not null)
+        {
+            (await ResolveModelAsync(modelOverride).ConfigureAwait(false))
+                .ValidateOptions(modelOverride.Options ?? new ModelCallOptions());
+            record = record with { ModelSelection = modelOverride };
+        }
+        await CreateRuntimeAsync(record, owner, isNewSession: false, cancellationToken, modelOverride).ConfigureAwait(false);
         return new SessionHandle(record.Id, record.WorkspaceRoot, record.Title);
+    }
+
+    private static async Task SwitchModelAsync(SessionRuntime runtime, ModelSelection model, CancellationToken ct)
+    {
+        if (runtime.IsTurnActive || runtime.HasPendingInputs)
+            throw new InvalidOperationException("Cannot override a model while this session has an active turn or queued input.");
+        var ack = await runtime.SubmitAsync(
+            new SwitchModelCommand(StrongId.NewCommandId(), runtime.SessionId, runtime.Revision, model), ct).ConfigureAwait(false);
+        if (!ack.Accepted)
+            throw new InvalidOperationException(ack.RejectionReason ?? "Failed to apply model override.");
+    }
+
+    private sealed class PendingOwnership(IDisposable? lease) : IDisposable
+    {
+        public void TransferTo(ConcurrentDictionary<SessionId, IDisposable> owners, SessionId sessionId)
+        {
+            if (lease is null)
+                return;
+            owners[sessionId] = lease;
+            lease = null;
+        }
+
+        public void Dispose() => lease?.Dispose();
     }
 
     internal async ValueTask<IDisposable> LockSessionLifecycleAsync(SessionId sessionId, CancellationToken cancellationToken)
@@ -276,6 +321,7 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
             }
         }
 
+        using var owner = new PendingOwnership(_options.Store.AcquireSessionLease(child.Id));
         await _options.Store.UpsertSessionAsync(child, cancellationToken).ConfigureAwait(false);
         try
         {
@@ -287,7 +333,7 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
             {
                 await _options.Store.AppendDurableEventsAsync(events, cancellationToken).ConfigureAwait(false);
             }
-            await CreateRuntimeAsync(child, isNewSession: false, cancellationToken).ConfigureAwait(false);
+            await CreateRuntimeAsync(child, owner, isNewSession: false, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -307,6 +353,10 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
     public ValueTask<IReadOnlyList<SessionSummary>> ListSessionsAsync(string? workspaceRoot, int limit, CancellationToken cancellationToken) =>
         _options.Store.ListSessionsAsync(workspaceRoot, limit, cancellationToken);
 
+    public ValueTask<IReadOnlyList<SessionSummary>> FindSessionsByPrefixAsync(
+        string prefix, bool includeArchived, CancellationToken cancellationToken) =>
+        _options.Store.FindSessionsByPrefixAsync(prefix, includeArchived, cancellationToken);
+
     public ValueTask<IReadOnlyList<SessionSummary>> ListSessionsAsync(
         string? workspaceRoot,
         int limit,
@@ -314,11 +364,33 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
         CancellationToken cancellationToken) =>
         _options.Store.ListSessionsAsync(workspaceRoot, limit, kind, cancellationToken);
 
+    public async ValueTask RenameSessionAsync(SessionId sessionId, string title, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(title);
+        using var lifecycle = await LockSessionLifecycleAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        if (_sessions.TryGetValue(sessionId, out var runtime))
+        {
+            var ack = await runtime.SubmitAsync(
+                new RenameSessionCommand(StrongId.NewCommandId(), sessionId, runtime.Revision, title), cancellationToken)
+                .ConfigureAwait(false);
+            if (!ack.Accepted)
+                throw new InvalidOperationException(ack.RejectionReason ?? "Failed to rename session.");
+            return;
+        }
+        using var owner = _options.Store.AcquireSessionLease(sessionId);
+        if (!await _options.Store.TryUpdateSessionTitleAsync(sessionId, title, SessionTitleSource.Custom, cancellationToken)
+            .ConfigureAwait(false))
+            throw new InvalidOperationException($"Session {sessionId.Value} not found.");
+        SessionTitleChanged?.Invoke(sessionId, title);
+    }
+
     public async ValueTask SetSessionArchivedAsync(
         SessionId sessionId,
         bool archived,
         CancellationToken cancellationToken)
     {
+        using var lifecycle = await LockSessionLifecycleAsync(sessionId, cancellationToken).ConfigureAwait(false);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         if (_sessions.TryGetValue(sessionId, out var runtime))
         {
@@ -327,6 +399,7 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
             return;
         }
 
+        using var owner = _options.Store.AcquireSessionLease(sessionId);
         await _options.Store.SetSessionArchivedAsync(sessionId, archived, cancellationToken).ConfigureAwait(false);
         SessionListChanged?.Invoke();
     }
@@ -410,9 +483,17 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
         }
 
         // Terminal handlers also take delivery locks; disposal must not hold those locks.
-        await removed.DisposeAsync().ConfigureAwait(false);
-        foreach (var child in children)
-            await child.DisposeAsync().ConfigureAwait(false);
+        try
+        {
+            await removed.DisposeAsync().ConfigureAwait(false);
+            foreach (var child in children)
+                await child.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_sessionOwners.TryRemove(sessionId, out var owner))
+                owner.Dispose();
+        }
         if (!Volatile.Read(ref _disposed))
         {
             SessionActivityChanged?.Invoke(sessionId);
@@ -484,24 +565,37 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
         return _options.Store.CountArchivedSessionsAsync(cancellationToken);
     }
 
-    public async ValueTask<int> DeleteArchivedSessionsAsync(CancellationToken cancellationToken)
+    public ValueTask<int> DeleteArchivedSessionsAsync(CancellationToken cancellationToken) =>
+        DeleteArchivedSessionsAsync(null, cancellationToken);
+
+    public async ValueTask<int> DeleteArchivedSessionsAsync(string? workspaceRoot, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 
         var archived = await _options.Store
-            .ListSessionsAsync(null, int.MaxValue, SessionListKind.Archived, cancellationToken)
+            .ListSessionsAsync(workspaceRoot, int.MaxValue, SessionListKind.Archived, cancellationToken)
             .ConfigureAwait(false);
         var archivedIds = archived.Select(summary => summary.Id).ToHashSet();
-        foreach (var (sessionId, runtime) in _sessions.ToArray())
+        var residents = _sessions.ToArray();
+        var children = residents.Where(pair => pair.Value.ParentSessionId.HasValue)
+            .ToLookup(pair => pair.Value.ParentSessionId!.Value, pair => pair.Key);
+        var pending = new Queue<SessionId>(archivedIds);
+        while (pending.TryDequeue(out var parent))
         {
-            if (runtime.IsArchived || archivedIds.Contains(sessionId))
+            foreach (var child in children[parent])
+                if (archivedIds.Add(child))
+                    pending.Enqueue(child);
+        }
+        foreach (var (sessionId, runtime) in residents)
+        {
+            if ((workspaceRoot is null && runtime.IsArchived) || archivedIds.Contains(sessionId))
                 await RemoveResidentSessionAsync(sessionId, runtime, idleThreshold: null, forgetSubagents: true,
                     cancellationToken).ConfigureAwait(false);
         }
         foreach (var sessionId in archivedIds)
             await DetachSubagentsAsync(sessionId, forget: true, cancellationToken).ConfigureAwait(false);
 
-        var deletion = await _options.Store.DeleteArchivedSessionsAsync(cancellationToken).ConfigureAwait(false);
+        var deletion = await _options.Store.DeleteArchivedSessionsAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
         foreach (var sessionId in deletion.DeletedSessionIds)
         {
             SessionDeleted?.Invoke(sessionId);
@@ -686,7 +780,9 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
     private SessionRuntime? GetActiveRuntime(SessionId sessionId) =>
         _sessions.TryGetValue(sessionId, out var runtime) ? runtime : null;
 
-    private async Task<SessionRuntime> CreateRuntimeAsync(SessionRecord record, bool isNewSession, CancellationToken cancellationToken)
+    private async Task<SessionRuntime> CreateRuntimeAsync(
+        SessionRecord record, PendingOwnership owner, bool isNewSession, CancellationToken cancellationToken,
+        ModelSelection? modelOverride = null)
     {
         var tools = _tools;
         if (_options.SessionToolsProvider is { } sessionTools)
@@ -714,6 +810,7 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
                 GitSnapshot = _options.GitSnapshotProvider?.Invoke(record.WorkspaceRoot),
                 SkillsListing = _options.SkillsListing,
                 UserSkillsBase = _options.UserSkillsBase,
+                UserDataDirectory = _options.UserDataDirectory,
                 DisabledSkillPathsProvider = _options.DisabledSkillPathsProvider,
                 DefaultModel = Volatile.Read(ref _defaultModel),
                 SessionTitleGenerationEnabled = _options.SessionTitleGenerationEnabled,
@@ -726,11 +823,26 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
             _options.PlanFileStore),
             CancellationToken.None,
             persistStartEvents: isNewSession).ConfigureAwait(false);
-        runtime.TurnStarted += OnSessionTurnStarted;
-        runtime.TurnFinished += OnSessionTurnFinished;
-        runtime.ActivityChanged += OnSessionActivityChanged;
-        runtime.TitleChanged += OnSessionTitleChanged;
-        _sessions[runtime.SessionId] = runtime;
+        try
+        {
+            if (modelOverride is not null)
+                await SwitchModelAsync(runtime, modelOverride, cancellationToken).ConfigureAwait(false);
+            lock (_resumeSync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                runtime.TurnStarted += OnSessionTurnStarted;
+                runtime.TurnFinished += OnSessionTurnFinished;
+                runtime.ActivityChanged += OnSessionActivityChanged;
+                runtime.TitleChanged += OnSessionTitleChanged;
+                owner.TransferTo(_sessionOwners, runtime.SessionId);
+                _sessions[runtime.SessionId] = runtime;
+            }
+        }
+        catch
+        {
+            await runtime.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
         foreach (var messenger in _subagentMessengers.Keys)
             messenger.ActivateParent(runtime.SessionId);
         NotifySessionActivityChanged(runtime.SessionId);
@@ -774,7 +886,7 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
     {
         var sources = _options.AgentInstructions is { Length: > 0 } raw
             ? [new AgentInstructionSource("AGENTS.md", "AGENTS.md", raw, Truncated: false, AgentInstructionScope.Workspace)]
-            : AgentInstructionsLoader.Load(workspaceRoot);
+            : AgentInstructionsLoader.Load(workspaceRoot, userDataDirectory: _options.UserDataDirectory);
         return AgentsMdSection.Render(sources);
     }
 
@@ -866,11 +978,12 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        lock (_resumeSync)
         {
-            return;
+            if (_disposed)
+                return;
+            _disposed = true;
         }
-        _disposed = true;
         foreach (var (sessionId, runtime) in _sessions.ToArray())
             await RemoveResidentSessionAsync(sessionId, runtime, idleThreshold: null, forgetSubagents: true,
                 CancellationToken.None).ConfigureAwait(false);
@@ -880,5 +993,12 @@ public sealed class AgentRuntime : IAgentRuntime, ISessionActivityRuntime
             subscription.Dispose();
         _subagentRuntimes.Clear();
         _subagentMessengers.Clear();
+        if (_options.OwnsStore)
+        {
+            if (_options.Store is IAsyncDisposable asyncStore)
+                await asyncStore.DisposeAsync().ConfigureAwait(false);
+            else if (_options.Store is IDisposable store)
+                store.Dispose();
+        }
     }
 }

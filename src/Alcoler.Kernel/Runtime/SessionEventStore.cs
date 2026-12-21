@@ -29,6 +29,8 @@ public sealed class SessionEventStore
     private readonly object _sync = new();
     private readonly List<SequencedEvent> _events = [];
     private readonly List<ChannelWriter<SequencedEvent>> _subscribers = [];
+    private ChannelWriter<SequencedEvent>? _turnWriter;
+    private List<SequencedEvent>? _pendingCompletion;
     private readonly TimeProvider _clock;
     private long _nextSequence = 1;
     private int _transientCount;
@@ -56,24 +58,68 @@ public sealed class SessionEventStore
     }
 
     public SequencedEvent Append(SessionEvent sessionEvent, DateTimeOffset? occurredAt = null)
+        => Append(sessionEvent, occurredAt, out _);
+
+    internal void StartTurnFeed(ChannelWriter<SequencedEvent> writer)
+    {
+        lock (_sync)
+            _turnWriter = writer;
+    }
+
+    internal void EndTurnFeed()
+    {
+        lock (_sync)
+        {
+            _turnWriter?.TryComplete();
+            _turnWriter = null;
+        }
+    }
+
+    // Live and replay subscribers must not see Idle before the terminal append and machine release.
+    internal void BeginTurnCompletion()
+    {
+        lock (_sync)
+            _pendingCompletion = [];
+    }
+
+    internal void PublishTurnCompletion()
+    {
+        lock (_sync)
+        {
+            if (_pendingCompletion is null)
+                return;
+            foreach (var item in _pendingCompletion)
+                Publish(item);
+            _pendingCompletion = null;
+        }
+    }
+
+    internal SequencedEvent Append(SessionEvent sessionEvent, DateTimeOffset? occurredAt, out ValueTask delivery)
     {
         lock (_sync)
         {
             var sequenced = new SequencedEvent(_nextSequence++, SessionId, occurredAt ?? _clock.GetUtcNow(), sessionEvent);
-            _events.Add(sequenced);
-            foreach (var writer in _subscribers)
-            {
-                writer.TryWrite(sequenced);
-            }
-            if (SessionEventRetention.IsTransient(sessionEvent))
-            {
-                // Eviction runs after fan-out: subscribers already received the evicted
-                // events, and replay only loses streaming preview for the in-flight step.
-                _transientCount++;
-                if (_transientCount > MaxResidentTransientEvents)
-                    EvictOldestTransient(MaxResidentTransientEvents / 2);
-            }
+            // Reserve delivery in sequence order. The producer waits outside the store lock.
+            delivery = _turnWriter?.WriteAsync(sequenced) ?? ValueTask.CompletedTask;
+            if (_pendingCompletion is null)
+                Publish(sequenced);
+            else
+                _pendingCompletion.Add(sequenced);
             return sequenced;
+        }
+    }
+
+    private void Publish(SequencedEvent sequenced)
+    {
+        _events.Add(sequenced);
+        foreach (var writer in _subscribers)
+            writer.TryWrite(sequenced);
+        if (SessionEventRetention.IsTransient(sequenced.Event))
+        {
+            // Eviction runs after fan-out, so replay alone loses the in-flight preview.
+            _transientCount++;
+            if (_transientCount > MaxResidentTransientEvents)
+                EvictOldestTransient(MaxResidentTransientEvents / 2);
         }
     }
 

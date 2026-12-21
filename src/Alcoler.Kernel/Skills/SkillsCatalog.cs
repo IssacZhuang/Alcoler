@@ -29,10 +29,12 @@ public sealed class SkillsCatalog
     private static readonly object CacheLock = new();
     private static readonly Dictionary<CacheKey, CacheEntry> Cache = [];
 
-    private readonly string _userSkillsBase;
+    private readonly string[] _userRoots;
 
-    public SkillsCatalog(string? userSkillsBase = null) =>
-        _userSkillsBase = userSkillsBase ?? DefaultUserSkillsBase();
+    public SkillsCatalog(string? userSkillsBase = null, string? userDataDirectory = null) =>
+        _userRoots = userDataDirectory is null
+            ? LevelRoots(userSkillsBase ?? DefaultUserSkillsBase())
+            : [Path.Combine(userDataDirectory, "skills")];
 
     public static string DefaultUserSkillsBase() =>
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -41,7 +43,7 @@ public sealed class SkillsCatalog
     {
         var key = new CacheKey(
             NormalizePath(workspaceRoot),
-            NormalizePath(_userSkillsBase),
+            string.Join('\0', _userRoots.Select(NormalizePath)),
             DisabledKey(disabledSkillPaths));
         lock (CacheLock)
         {
@@ -50,12 +52,13 @@ public sealed class SkillsCatalog
         }
 
         var byName = new Dictionary<string, SkillInfo>(StringComparer.OrdinalIgnoreCase);
-        foreach (var skill in LoadLevel(workspaceRoot, SkillSource.Workspace))
+        var workspaceRoots = LevelRoots(workspaceRoot);
+        foreach (var skill in LoadLevel(workspaceRoots, SkillSource.Workspace))
             byName.TryAdd(skill.Name, skill);
-        foreach (var skill in LoadLevel(_userSkillsBase, SkillSource.User))
+        foreach (var skill in LoadLevel(_userRoots, SkillSource.User))
             byName.TryAdd(skill.Name, skill);
         var skills = Visible(byName, disabledSkillPaths);
-        var entry = CacheEntry.Capture(workspaceRoot, _userSkillsBase, skills);
+        var entry = CacheEntry.Capture([.. workspaceRoots, .. _userRoots], skills);
         lock (CacheLock)
         {
             Cache[key] = entry;
@@ -70,18 +73,16 @@ public sealed class SkillsCatalog
         return string.Join('\0', disabledSkillPaths.Select(NormalizePath).OrderBy(path => path, PathComparer));
     }
 
-    private static string[] SkillRoots(string workspaceRoot, string userSkillsBase) =>
+    private static string[] LevelRoots(string root) =>
     [
-        Path.Combine(workspaceRoot, BrandDirectoryName, "skills"),
-        Path.Combine(workspaceRoot, AgentsDirectoryName, "skills"),
-        Path.Combine(userSkillsBase, BrandDirectoryName, "skills"),
-        Path.Combine(userSkillsBase, AgentsDirectoryName, "skills"),
+        Path.Combine(root, BrandDirectoryName, "skills"),
+        Path.Combine(root, AgentsDirectoryName, "skills"),
     ];
 
     public IReadOnlyList<SkillInfo> LoadUserSkills(IReadOnlyList<string>? disabledSkillPaths = null)
     {
         var byName = new Dictionary<string, SkillInfo>(StringComparer.OrdinalIgnoreCase);
-        foreach (var skill in LoadLevel(_userSkillsBase, SkillSource.User))
+        foreach (var skill in LoadLevel(_userRoots, SkillSource.User))
             byName.TryAdd(skill.Name, skill);
         return Visible(byName, disabledSkillPaths);
     }
@@ -112,9 +113,8 @@ public sealed class SkillsCatalog
     private static StringComparer PathComparer =>
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    private static IEnumerable<SkillInfo> LoadLevel(string baseDirectory, SkillSource source) =>
-        new[] { BrandDirectoryName, AgentsDirectoryName }
-            .SelectMany(directoryName => LoadFrom(Path.Combine(baseDirectory, directoryName, "skills"), source));
+    private static IEnumerable<SkillInfo> LoadLevel(string[] roots, SkillSource source) =>
+        roots.SelectMany(root => LoadFrom(root, source));
 
     public static string StripFrontMatterForTool(string text) =>
         StripFrontMatter(text, out _);
@@ -147,9 +147,9 @@ public sealed class SkillsCatalog
             return true;
         }
 
-        public static CacheEntry Capture(string workspaceRoot, string userSkillsBase, IReadOnlyList<SkillInfo> skills)
+        public static CacheEntry Capture(string[] directories, IReadOnlyList<SkillInfo> skills)
         {
-            var roots = SkillRoots(workspaceRoot, userSkillsBase)
+            var roots = directories
                 .Select(path => (path, Directory.Exists(path),
                     Directory.Exists(path) ? Directory.GetLastWriteTimeUtc(path) : DateTime.MinValue))
                 .ToArray();

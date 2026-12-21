@@ -20,8 +20,10 @@ The project is not a stable product. Interfaces, persistence formats, and behavi
 | `src/Alcoler.Adapters` | Model providers, storage, shell and file tools, MCP, web access |
 | `src/Alcoler.Browser` | Engine-agnostic browser automation (CDP core, controller, Browser tool) |
 | `src/Alcoler.Browser.Chromium` | Cross-platform external Chromium backend (real browser process over loopback CDP) |
+| `src/Alcoler.Host` | UI-independent host wiring (config, model catalog, SIWC auth, MCP, headless runtime composition) |
+| `src/Alcoler.Cli` | Cross-platform CLI frontend (interactive REPL, headless one-shot execution, session/model/auth commands) |
 | `src/Alcoler` | Avalonia desktop workbench (embeds WebView2 as the Windows browser backend) |
-| `tests/` | Kernel, workbench, and browser test suites |
+| `tests/` | Kernel, workbench, CLI, remote, and browser test suites |
 
 ## Build and Run
 
@@ -30,6 +32,7 @@ Alcoler targets .NET 10. The workbench runs on Windows; the browser tool additio
 ```sh
 dotnet build Alcoler.slnx
 dotnet run --project src/Alcoler/Alcoler.csproj
+dotnet run --project src/Alcoler.Cli/Alcoler.Cli.csproj -- --help
 ```
 
 Run the test suites with:

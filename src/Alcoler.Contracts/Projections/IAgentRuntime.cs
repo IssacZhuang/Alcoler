@@ -1,5 +1,6 @@
 using Alcoler.Contracts.Events;
 using Alcoler.Contracts.Identifiers;
+using Alcoler.Contracts.Models;
 using Alcoler.Contracts.Sessions;
 using Alcoler.Contracts.Tools;
 
@@ -64,6 +65,25 @@ public interface IAgentRuntime : IAsyncDisposable
 
     ValueTask<SessionHandle> ResumeSessionAsync(SessionId sessionId, CancellationToken cancellationToken);
 
+    async ValueTask<SessionHandle> ResumeSessionAsync(
+        SessionId sessionId, ModelSelection? modelOverride, CancellationToken cancellationToken)
+    {
+        var handle = await ResumeSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        if (modelOverride is not null)
+        {
+            using var projection = Subscribe(handle.Id);
+            var ack = await SubmitAsync(new Commands.SwitchModelCommand(
+                StrongId.NewCommandId(), handle.Id, projection.Snapshot().Revision, modelOverride), cancellationToken)
+                .ConfigureAwait(false);
+            if (!ack.Accepted)
+                throw new InvalidOperationException(ack.RejectionReason ?? "Failed to apply model override.");
+        }
+        return handle;
+    }
+
+    ValueTask RenameSessionAsync(SessionId sessionId, string title, CancellationToken cancellationToken) =>
+        ValueTask.FromException(new NotSupportedException("This runtime does not support session renaming."));
+
     ValueTask<SessionHandle> ForkSessionAsync(
         SessionId sourceSessionId,
         MessageId boundaryMessageId,
@@ -72,6 +92,10 @@ public interface IAgentRuntime : IAsyncDisposable
             new NotSupportedException("This runtime does not support forking sessions."));
 
     ValueTask<IReadOnlyList<SessionSummary>> ListSessionsAsync(string? workspaceRoot, int limit, CancellationToken cancellationToken);
+
+    ValueTask<IReadOnlyList<SessionSummary>> FindSessionsByPrefixAsync(
+        string prefix, bool includeArchived, CancellationToken cancellationToken) =>
+        Storage.SessionLookup.ByPrefixAsync(ListSessionsAsync, prefix, includeArchived, cancellationToken);
 
     ValueTask<IReadOnlyList<SessionSummary>> ListSessionsAsync(
         string? workspaceRoot,
@@ -102,6 +126,11 @@ public interface IAgentRuntime : IAsyncDisposable
 
     ValueTask<int> DeleteArchivedSessionsAsync(CancellationToken cancellationToken) =>
         ValueTask.FromException<int>(new NotSupportedException("This runtime does not support deleting archived sessions."));
+
+    ValueTask<int> DeleteArchivedSessionsAsync(string? workspaceRoot, CancellationToken cancellationToken) =>
+        workspaceRoot is null
+            ? DeleteArchivedSessionsAsync(cancellationToken)
+            : ValueTask.FromException<int>(new NotSupportedException("This runtime does not support workspace-scoped deletion."));
 
     ValueTask<Commands.CommandAck> SubmitAsync(Commands.ConversationCommand command, CancellationToken cancellationToken);
 

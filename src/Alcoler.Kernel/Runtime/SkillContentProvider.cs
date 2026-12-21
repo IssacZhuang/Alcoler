@@ -10,9 +10,9 @@ namespace Alcoler.Kernel.Runtime;
 /// </summary>
 internal sealed class SkillContentProvider(
     string workspaceRoot, string? userSkillsBase = null,
-    Func<IReadOnlyList<string>>? disabledSkillPaths = null) : ISkillContentProvider
+    Func<IReadOnlyList<string>>? disabledSkillPaths = null, string? userDataDirectory = null) : ISkillContentProvider
 {
-    private readonly SkillsCatalog _catalog = new(userSkillsBase);
+    private readonly SkillsCatalog _catalog = new(userSkillsBase, userDataDirectory);
     public SkillDocument? TryLoad(string name, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

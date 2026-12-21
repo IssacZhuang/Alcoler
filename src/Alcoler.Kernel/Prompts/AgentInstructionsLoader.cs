@@ -12,11 +12,12 @@ public static class AgentInstructionsLoader
     private const string InstructionsFileName = "AGENTS.md";
     private const int MaxBytes = 100 * 1024;
 
-    public static IReadOnlyList<AgentInstructionSource> Load(string workspaceRoot, string? userHome = null)
+    public static IReadOnlyList<AgentInstructionSource> Load(
+        string workspaceRoot, string? userHome = null, string? userDataDirectory = null)
     {
         var home = userHome ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var candidates = new List<(string FilePath, AgentInstructionScope Scope)>();
-        var userFile = Path.Combine(home, ".alcoler", InstructionsFileName);
+        var userFile = Path.Combine(userDataDirectory ?? Path.Combine(home, ".alcoler"), InstructionsFileName);
         if (IsFile(userFile))
             candidates.Add((userFile, AgentInstructionScope.User));
         if (FindWorkspaceInstructions(Path.GetFullPath(workspaceRoot)) is { } workspaceFile)

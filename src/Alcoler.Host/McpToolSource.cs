@@ -6,7 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Alcoler;
 
-internal sealed class McpToolSource : IAsyncDisposable
+public sealed class McpToolSource : IAsyncDisposable
 {
     private readonly object _gate = new();
     private readonly ILoggerFactory _loggerFactory;

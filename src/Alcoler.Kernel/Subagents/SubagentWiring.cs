@@ -259,6 +259,7 @@ public static class SubagentWiring
                 ResolveShell = options.ResolveShell,
                 GitSnapshotProvider = options.GitSnapshotProvider,
                 UserSkillsBase = options.UserSkillsBase,
+                UserDataDirectory = options.UserDataDirectory,
                 DisabledSkillPathsProvider = options.DisabledSkillPathsProvider,
                 PlanFileStore = options.PlanFileStore,
                 Logging = options.Logging,

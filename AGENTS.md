@@ -32,6 +32,14 @@ Baseline from the kernel memory probe (`tests/Alcoler.Kernel.Tests/EndToEnd/Memo
 
 Bounded retention is enforced at four points: `SessionEventStore` caps resident transient events (2048, halved on overflow) so a turn that never seals cannot accumulate streaming events without end; a one-shot timer re-armed at each turn end sweeps the sealed-turn grace tail once a session idles; `AgentRuntime.UnloadIdleSessionsAsync` disposes sessions fully idle past 1 hour (never with an active turn, queued input, pending interaction, running job, running subagent, or a resident parent), driven by the desktop app's 5-minute maintenance tick, with durable state reloading on the next resume; and the desktop app compacts the large object heap once after a session stays busy 10+ minutes and then goes idle (30-minute cooldown). Browser resources are bounded separately by the idle-close timer described under Browser Backends.
 
+## CLI
+
+`src/Alcoler.Host` holds UI-independent runtime composition for the desktop workbench and `src/Alcoler.Cli`. The CLI uses `SessionService` for workspace and session lookup and `ModelResolver` for model selection. It runs `AgentRuntime` in-process with headless Chromium and supports an ANSI REPL, single prompts (`-p` or piped stdin, `--output-format text|json|jsonl`), and `sessions`, `models`, and `auth` commands. A custom `--data-dir` scopes configuration, credentials, storage, logging, user instructions, skills, and browser data. Workspace instructions and skills still apply.
+
+Single turns use `ITurnExecutionRuntime.ExecuteTurnAsync`. A bounded feed waits for slow consumers and completion includes the submitted command's result. The CLI rejects busy sessions and held input queues. Non-interactive runs decline permission requests without sending feedback and leave interactive questions unanswered. Resuming with `--reasoning` keeps the saved model. Use `-m` to replace an unavailable model.
+
+SQLite-backed runtimes acquire an exclusive per-session file handle before recovery and release it on unload or process exit. Other processes can list sessions and work on different sessions. Switching REPL sessions unloads idle sessions. `sessions purge-archived` deletes archived sessions and their descendants in the current workspace or the one selected with `-C`. Global deletion requires `--all`. Verify with `tests/Alcoler.Cli.Tests`, `TurnExecutionTests`, and `SharedSessionTests`.
+
 ## Changelog
 
 No CHANGELOG and no standalone documents are maintained; this file is the only long-term maintained document.

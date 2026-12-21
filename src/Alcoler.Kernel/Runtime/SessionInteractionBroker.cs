@@ -112,6 +112,13 @@ public sealed class SessionInteractionBroker : IPermissionBroker, IUserInteracti
         }
     }
 
+    internal Task ResolutionAsync(InteractionId id)
+    {
+        if (_pendingPermissions.TryGetValue(id, out var permission))
+            return permission.Task;
+        return _pendingInteractions.TryGetValue(id, out var interaction) ? interaction.Task : Task.CompletedTask;
+    }
+
     public bool ResolvePermission(InteractionId interactionId, PermissionDecision decision)
     {
         if (decision.Outcome == PermissionOutcome.Modified && decision.ModifiedInput is null)

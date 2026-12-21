@@ -3,7 +3,6 @@ using System.Text.Json.Serialization;
 using Alcoler.Contracts.Models;
 using Alcoler.Contracts.Permissions;
 using Alcoler.Contracts.Tools;
-using Alcoler.Localization;
 
 namespace Alcoler;
 
@@ -141,7 +140,7 @@ public sealed record WorkbenchConfig(
         return parsed with
         {
             Theme = string.IsNullOrWhiteSpace(parsed.Theme) ? "dark" : parsed.Theme,
-            Language = Loc.NormalizeConfiguredLanguage(parsed.Language),
+            Language = NormalizeLanguage(parsed.Language),
             AutoArchiveOlderThanDays = Math.Clamp(parsed.AutoArchiveOlderThanDays, 1, 365),
             Remote = parsed.Remote?.Clamped(),
         };
@@ -180,25 +179,65 @@ public sealed record WorkbenchConfig(
     {
         TypeInfoResolver = WorkbenchConfigJsonContext.Default,
     };
+
+    private static string NormalizeLanguage(string? configured)
+    {
+        var normalized = configured?.Trim();
+        if (string.Equals(normalized, "en", StringComparison.OrdinalIgnoreCase))
+            return "en";
+        if (string.Equals(normalized, "zh", StringComparison.OrdinalIgnoreCase))
+            return "zh";
+        return "auto";
+    }
 }
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(WorkbenchConfig))]
 internal sealed partial class WorkbenchConfigJsonContext : JsonSerializerContext;
 
+public sealed record AlcolerDataPaths(string Root)
+{
+    public static AlcolerDataPaths Default => new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        ".alcoler"));
+
+    public string ConfigPath => Path.Combine(Root, "config.json");
+
+    public string DatabasePath => Path.Combine(Root, "db", "db.sqlite");
+
+    public string ArtifactsPath => Path.Combine(Root, "artifacts");
+
+    public string ExecPath => Path.Combine(Root, "exec");
+
+    public string PlansPath => Path.Combine(Root, "plans");
+
+    public string LogsPath => Path.Combine(Root, "logs");
+
+    public string BrowserPath => Path.Combine(Root, "browser");
+
+    public string BrowserRuntimePath => Path.Combine(Root, "browser-runtime");
+
+    public string? UserDataDirectory => string.Equals(
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(Root)), Default.Root,
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+        ? null : Path.GetFullPath(Root);
+
+    public string AuthPath => Path.Combine(Root, "auth.json");
+
+    public string RemotePath => Path.Combine(Root, "remote");
+}
+
 public static class WorkbenchDataPaths
 {
-    public static string Root => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        ".alcoler");
+    public static string Root => AlcolerDataPaths.Default.Root;
 
-    public static string DatabasePath => Path.Combine(Root, "db", "db.sqlite");
+    public static string DatabasePath => AlcolerDataPaths.Default.DatabasePath;
 
-    public static string ArtifactsPath => Path.Combine(Root, "artifacts");
+    public static string ArtifactsPath => AlcolerDataPaths.Default.ArtifactsPath;
 
-    public static string ExecPath => Path.Combine(Root, "exec");
+    public static string ExecPath => AlcolerDataPaths.Default.ExecPath;
 
-    public static string PlansPath => Path.Combine(Root, "plans");
+    public static string PlansPath => AlcolerDataPaths.Default.PlansPath;
 
-    public static string LogsPath => Path.Combine(Root, "logs");
+    public static string LogsPath => AlcolerDataPaths.Default.LogsPath;
 }

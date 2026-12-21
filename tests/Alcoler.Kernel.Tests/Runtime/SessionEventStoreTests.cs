@@ -8,6 +8,30 @@ namespace Alcoler.Kernel.Tests.Runtime;
 public class SessionEventStoreTests
 {
     [Fact]
+    public void TurnCompletion_IsPublishedInOrderAfterPersistenceAndRelease()
+    {
+        var store = new SessionEventStore(StrongId.NewSessionId(), TimeProvider.System);
+        var turn = StrongId.NewTurnId();
+        using var live = store.Subscribe(0);
+        store.BeginTurnCompletion();
+        var completed = store.Append(new TurnCompletedEvent(turn, TurnOutcome.Completed));
+        using var late = store.Subscribe(0);
+        var title = store.Append(new SessionTitleChangedEvent("updated"));
+        Assert.False(live.Reader.TryRead(out _));
+        Assert.False(late.Reader.TryRead(out _));
+
+        store.PublishTurnCompletion();
+        foreach (var subscriber in new[] { live, late })
+        {
+            Assert.True(subscriber.Reader.TryRead(out var first));
+            Assert.Equal(completed, first);
+            Assert.True(subscriber.Reader.TryRead(out var second));
+            Assert.Equal(title, second);
+            Assert.False(subscriber.Reader.TryRead(out _));
+        }
+    }
+
+    [Fact]
     public void Append_TransientOverflow_EvictsOldestToHalfCapAndKeepsDurableEvents()
     {
         var store = new SessionEventStore(StrongId.NewSessionId(), TimeProvider.System);

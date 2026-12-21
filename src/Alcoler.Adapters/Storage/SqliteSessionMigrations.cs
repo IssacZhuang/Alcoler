@@ -68,9 +68,12 @@ public sealed partial class SqliteSessionStore
     {
         Execute(connection, "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)");
 
+        // Another CLI process may be initializing the same data directory.
+        using var transaction = connection.BeginTransaction();
         long current;
         using (var command = connection.CreateCommand())
         {
+            command.Transaction = transaction;
             command.CommandText = "SELECT COALESCE(MAX(version), 0) FROM schema_version";
             current = Convert.ToInt64(command.ExecuteScalar());
         }
@@ -80,7 +83,6 @@ public sealed partial class SqliteSessionStore
             return;
         }
 
-        using var transaction = connection.BeginTransaction();
         foreach (var (version, sql) in Migrations)
         {
             if (version <= current)

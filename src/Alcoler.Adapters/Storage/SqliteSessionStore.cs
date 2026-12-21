@@ -20,10 +20,10 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
     public SqliteSessionStore(string databasePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
-        _databasePath = databasePath;
+        _databasePath = databasePath == ":memory:" ? databasePath : Path.GetFullPath(databasePath);
         _connectionString = new SqliteConnectionStringBuilder
         {
-            DataSource = databasePath,
+            DataSource = _databasePath,
             Pooling = false,
         }.ToString();
     }
@@ -50,6 +50,9 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
             try
             {
                 await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                connection.CreateCollation("WORKSPACE_PATH", static (left, right) => string.Compare(
+                    Path.TrimEndingDirectorySeparator(left), Path.TrimEndingDirectorySeparator(right),
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
                 Execute(connection, "PRAGMA journal_mode=WAL;");
                 ApplyMigrations(connection);
                 _connection = connection;
@@ -167,7 +170,7 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
                 FROM session
                 WHERE parent_session_id IS NULL
                   AND is_archived = $is_archived
-                  AND ($workspace_root IS NULL OR workspace_root = $workspace_root)
+                  AND ($workspace_root IS NULL OR workspace_root = $workspace_root COLLATE WORKSPACE_PATH)
                 ORDER BY updated_at DESC
                 LIMIT $limit
                 """;
@@ -184,6 +187,30 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
             return summaries;
         }, cancellationToken);
     }
+
+    public ValueTask<IReadOnlyList<SessionSummary>> FindSessionsByPrefixAsync(
+        string prefix, bool includeArchived, CancellationToken cancellationToken) =>
+        QueryAsync<IReadOnlyList<SessionSummary>>(connection =>
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT id, title, workspace_root, permission_mode, model_selection_json, plan_enabled,
+                       created_at, updated_at, is_archived, parent_session_id
+                FROM session
+                WHERE parent_session_id IS NULL
+                  AND ($include_archived OR is_archived = 0)
+                  AND substr(id, 1, length($prefix)) = $prefix COLLATE NOCASE
+                ORDER BY id COLLATE NOCASE
+                LIMIT 6
+                """;
+            command.Parameters.AddWithValue("$prefix", prefix);
+            command.Parameters.AddWithValue("$include_archived", includeArchived);
+            using var reader = command.ExecuteReader();
+            var summaries = new List<SessionSummary>();
+            while (reader.Read())
+                summaries.Add(ReadSummary(reader));
+            return summaries;
+        }, cancellationToken);
 
     public ValueTask SetSessionArchivedAsync(
         SessionId sessionId,
@@ -204,27 +231,42 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(excludedSessionIds);
-        var excluded = excludedSessionIds.Distinct().ToArray();
+        var excluded = excludedSessionIds.ToHashSet();
         return QueryAsync(connection =>
         {
+            using var leases = new MaintenanceLeases(this);
+            using var transaction = connection.BeginTransaction();
             using var command = connection.CreateCommand();
-            var exclusionClause = excluded.Length == 0
-                ? string.Empty
-                : $" AND id NOT IN ({string.Join(", ", Enumerable.Range(0, excluded.Length).Select(index => $"$excluded{index}"))})";
-            command.CommandText = $"""
-                UPDATE session
-                SET is_archived = 1
+            command.Transaction = transaction;
+            command.CommandText = """
+                SELECT id FROM session
                 WHERE parent_session_id IS NULL
                   AND is_archived = 0
-                  AND updated_at < $cutoff{exclusionClause}
+                  AND updated_at < $cutoff
                 """;
             command.Parameters.AddWithValue("$cutoff", ToUtcIso(cutoff));
-            for (var index = 0; index < excluded.Length; index++)
+            List<SessionId> stale = [];
+            using (var reader = command.ExecuteReader())
             {
-                command.Parameters.AddWithValue($"$excluded{index}", excluded[index].Value);
+                while (reader.Read())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var id = new SessionId(reader.GetString(0));
+                    if (!excluded.Contains(id) && leases.TryAcquire(id))
+                        stale.Add(id);
+                }
             }
-
-            return command.ExecuteNonQuery();
+            command.CommandText = "UPDATE session SET is_archived = 1 WHERE id = $id";
+            command.Parameters.Clear();
+            var parameter = command.Parameters.Add("$id", SqliteType.Text);
+            foreach (var id in stale)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                parameter.Value = id.Value;
+                command.ExecuteNonQuery();
+            }
+            transaction.Commit();
+            return stale.Count;
         }, cancellationToken);
     }
 
@@ -242,8 +284,13 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
         }, cancellationToken);
 
     public ValueTask<ArchivedSessionDeletion> DeleteArchivedSessionsAsync(CancellationToken cancellationToken) =>
+        DeleteArchivedSessionsAsync(null, cancellationToken);
+
+    public ValueTask<ArchivedSessionDeletion> DeleteArchivedSessionsAsync(
+        string? workspaceRoot, CancellationToken cancellationToken) =>
         QueryAsync(connection =>
         {
+            using var leases = new MaintenanceLeases(this);
             using var transaction = connection.BeginTransaction();
             int taskCount;
             using (var count = connection.CreateCommand())
@@ -254,7 +301,9 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
                     FROM session
                     WHERE parent_session_id IS NULL
                       AND is_archived = 1
+                      AND ($workspace_root IS NULL OR workspace_root = $workspace_root COLLATE WORKSPACE_PATH)
                     """;
+                count.Parameters.AddWithValue("$workspace_root", (object?)workspaceRoot ?? DBNull.Value);
                 taskCount = Convert.ToInt32(count.ExecuteScalar(), CultureInfo.InvariantCulture);
             }
 
@@ -266,7 +315,10 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
                     CREATE TEMP TABLE archived_cleanup_ids (id TEXT PRIMARY KEY);
                     INSERT INTO archived_cleanup_ids (id)
                     WITH RECURSIVE doomed(id) AS (
-                        SELECT id FROM session WHERE is_archived = 1
+                        SELECT id FROM session
+                        WHERE is_archived = 1
+                          AND ($workspace_root IS NULL OR
+                               (parent_session_id IS NULL AND workspace_root = $workspace_root COLLATE WORKSPACE_PATH))
                         UNION
                         SELECT child.id
                         FROM session child
@@ -274,18 +326,8 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
                     )
                     SELECT id FROM doomed;
                     """;
+                collect.Parameters.AddWithValue("$workspace_root", (object?)workspaceRoot ?? DBNull.Value);
                 collect.ExecuteNonQuery();
-            }
-
-            using (var delete = connection.CreateCommand())
-            {
-                delete.Transaction = transaction;
-                delete.CommandText = """
-                    DELETE FROM message WHERE session_id IN (SELECT id FROM archived_cleanup_ids);
-                    DELETE FROM durable_event WHERE session_id IN (SELECT id FROM archived_cleanup_ids);
-                    DELETE FROM session WHERE id IN (SELECT id FROM archived_cleanup_ids);
-                    """;
-                delete.ExecuteNonQuery();
             }
 
             var deletedSessionIds = new List<SessionId>();
@@ -296,15 +338,23 @@ public sealed partial class SqliteSessionStore : ISessionStore, IAsyncDisposable
                 using var reader = select.ExecuteReader();
                 while (reader.Read())
                 {
-                    deletedSessionIds.Add(new SessionId(reader.GetString(0)));
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var id = new SessionId(reader.GetString(0));
+                    leases.Acquire(id);
+                    deletedSessionIds.Add(id);
                 }
             }
 
-            using (var drop = connection.CreateCommand())
+            using (var delete = connection.CreateCommand())
             {
-                drop.Transaction = transaction;
-                drop.CommandText = "DROP TABLE archived_cleanup_ids";
-                drop.ExecuteNonQuery();
+                delete.Transaction = transaction;
+                delete.CommandText = """
+                    DELETE FROM message WHERE session_id IN (SELECT id FROM archived_cleanup_ids);
+                    DELETE FROM durable_event WHERE session_id IN (SELECT id FROM archived_cleanup_ids);
+                    DELETE FROM session WHERE id IN (SELECT id FROM archived_cleanup_ids);
+                    DROP TABLE archived_cleanup_ids;
+                    """;
+                delete.ExecuteNonQuery();
             }
 
             transaction.Commit();

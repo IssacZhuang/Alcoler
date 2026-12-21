@@ -39,6 +39,8 @@ public sealed class SessionRuntimeOptions
 
     public string? UserSkillsBase { get; init; }
 
+    public string? UserDataDirectory { get; init; }
+
     public Func<IReadOnlyList<string>>? DisabledSkillPathsProvider { get; init; }
 
     public string? ShellName { get; init; }
@@ -75,7 +77,7 @@ public sealed record SessionRuntimeDeps(
     ITodoStore? TodoStore = null,
     IPlanFileStore? PlanFileStore = null);
 
-public sealed class SessionRuntime : IAsyncDisposable
+public sealed partial class SessionRuntime : IAsyncDisposable
 {
     private const int StreamRecoveryMaxRetries = 10;
     private const int MaxInputImages = 8;
@@ -182,7 +184,8 @@ public sealed class SessionRuntime : IAsyncDisposable
         _auxModel = new SessionAuxModelClient(() => _record.ModelSelection ?? deps.Options.DefaultModel, deps.ResolveModel,
             new ModelCacheAffinity(record.Id.Value, record.ParentSessionId?.Value));
         _skills = new SkillContentProvider(
-            record.WorkspaceRoot, deps.Options.UserSkillsBase, deps.Options.DisabledSkillPathsProvider);
+            record.WorkspaceRoot, deps.Options.UserSkillsBase, deps.Options.DisabledSkillPathsProvider,
+            deps.Options.UserDataDirectory);
         _lastActivityUtcTicks = deps.Clock.GetUtcNow().UtcTicks;
         _isGitRepository = RuntimeEnvironmentFacts.IsGitRepository(record.WorkspaceRoot);
         _gitSnapshotSection = deps.Options.GitSnapshot is { } snapshot && _isGitRepository
@@ -614,7 +617,8 @@ public sealed class SessionRuntime : IAsyncDisposable
         BumpRevision();
     }
 
-    private async Task<CommandAck> HandleSendTextAsync(SendTextCommand sendText, CancellationToken ct)
+    private async Task<CommandAck> HandleSendTextAsync(
+        SendTextCommand sendText, CancellationToken ct, TurnExecution? execution = null)
     {
         sendText = sendText with { Text = sendText.Text ?? string.Empty };
         var images = sendText.Images?.ToArray();
@@ -643,7 +647,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
         else
         {
-            StartTurnFor(input);
+            StartTurnFor(input, execution);
         }
 
         BumpRevision();
@@ -889,7 +893,7 @@ public sealed class SessionRuntime : IAsyncDisposable
             : CommandAck.Rejected(compact.CommandId, Revision, "compaction failed; see session events");
     }
 
-    private void StartTurnFor(PendingTurnInput input)
+    private void StartTurnFor(PendingTurnInput input, TurnExecution? execution = null)
     {
         lock (_pendingSync)
         {
@@ -903,21 +907,26 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         _transientSweepTimer?.Dispose();
         _transientSweepTimer = null;
-        _turnCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
+        _turnCts = execution is null
+            ? CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token)
+            : CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token, execution.CancellationToken);
         var turnCts = _turnCts;
-        TurnStarted?.Invoke(this);
-        _turnTask = RunTurnAsync(input, turnCts.Token);
+        if (execution is not null)
+            _events.StartTurnFeed(execution.Writer);
+        _turnTask = RunTurnAsync(input, turnCts.Token, execution);
     }
 
-    private async Task RunTurnAsync(PendingTurnInput input, CancellationToken turnCt)
+    private async Task RunTurnAsync(PendingTurnInput input, CancellationToken turnCt, TurnExecution? execution)
     {
-        var turnId = StrongId.NewTurnId();
+        var turnId = execution?.TurnId ?? StrongId.NewTurnId();
         var holdQueue = false;
         var outcome = TurnOutcome.Completed;
         LastTurnError = null;
         try
         {
+            TurnStarted?.Invoke(this);
             var command = input.Command;
+            turnCt.ThrowIfCancellationRequested();
             if (command is not null)
                 await ApplyInputIntentAsync(command).ConfigureAwait(false);
             var selection = command?.ModelSelection ?? _record.ModelSelection ?? _deps.Options.DefaultModel
@@ -1067,6 +1076,7 @@ public sealed class SessionRuntime : IAsyncDisposable
                     _completedTurnFinishedAt = finishedAt;
                     _completedTurnId = turnId;
                 }
+                _events.BeginTurnCompletion();
                 try
                 {
                     if (outcome == TurnOutcome.Failed)
@@ -1077,9 +1087,16 @@ public sealed class SessionRuntime : IAsyncDisposable
                 }
                 catch (Exception ex)
                 {
-                    // A failed durable append must not strand the machine busy: the event is
-                    // already in the in-memory log the projection consumes.
+                    // The in-memory terminal event still has to release live subscribers.
                     _deps.Logger.LogError(ex, "Turn {TurnId} completion announcement failed.", turnId);
+                    if (execution is not null && outcome == TurnOutcome.Completed)
+                    {
+                        outcome = TurnOutcome.Failed;
+                        LastTurnError = $"Could not persist turn completion: {ex.Message}";
+                        holdQueue = true;
+                        lock (_pendingSync)
+                            _lastTurnOutcome = outcome;
+                    }
                 }
                 ReleaseTurnMachine();
                 _turnLocalRequestMessages.Clear();
@@ -1100,6 +1117,12 @@ public sealed class SessionRuntime : IAsyncDisposable
             }
             finally
             {
+                _events.PublishTurnCompletion();
+                if (execution is not null)
+                {
+                    execution.Finish(outcome, LastTurnError);
+                    _events.EndTurnFeed();
+                }
                 _commandLock.Release();
             }
             try
@@ -2235,7 +2258,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         {
             // Load still runs every assembly so its IsCurrent() freshness check keeps its
             // cadence; only the rendered string is cached per loaded catalog instance.
-            var skills = new SkillsCatalog(_deps.Options.UserSkillsBase)
+            var skills = new SkillsCatalog(_deps.Options.UserSkillsBase, _deps.Options.UserDataDirectory)
                 .Load(_record.WorkspaceRoot, _deps.Options.DisabledSkillPathsProvider?.Invoke());
             if (!ReferenceEquals(skills, _skillsListingSource))
             {
@@ -2430,7 +2453,8 @@ public sealed class SessionRuntime : IAsyncDisposable
 
     private async ValueTask EmitAsync(SessionEvent sessionEvent, bool persist, DateTimeOffset? occurredAt = null)
     {
-        var sequenced = _events.Append(sessionEvent, occurredAt);
+        var sequenced = _events.Append(sessionEvent, occurredAt, out var delivery);
+        await delivery.ConfigureAwait(false);
         if (TracksPendingRequests(sessionEvent)
             || sessionEvent is SubagentStartedEvent or SubagentStatusChangedEvent)
         {

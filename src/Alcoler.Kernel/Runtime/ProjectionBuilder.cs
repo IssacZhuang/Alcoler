@@ -27,6 +27,14 @@ public sealed class ProjectionBuilder
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private static readonly JsonElement EmptyObject = JsonDocument.Parse("{}").RootElement.Clone();
 
+    public ProjectionBuilder() { }
+
+    internal ProjectionBuilder(string workspaceRoot, ConversationState state)
+    {
+        _workspaceRoot = workspaceRoot;
+        _state = state;
+    }
+
     public ConversationState State { get { lock (_sync) return _state; } }
 
     public (IReadOnlyList<ConversationRow> Rows, ConversationState State) SnapshotState()
